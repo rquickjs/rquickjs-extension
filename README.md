@@ -21,7 +21,10 @@ use rquickjs_extension::ExtensionBuilder;
 async fn main() {
     let rt = AsyncRuntime::new().unwrap();
 
-    let (loader, resolver, initializer) = ExtensionBuilder::new().with_extension(MyExtension).build();
+    let (loader, resolver, initializer) = ExtensionBuilder::new()
+        .with_extension(MyExtension)
+        .build()
+        .unwrap();
 
     rt.set_loader(resolver, loader).await;
 

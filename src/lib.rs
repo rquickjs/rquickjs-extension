@@ -8,7 +8,9 @@
 //! that would allow it to have options and/or set global values.
 
 pub use self::definition::{Extension, GlobalsOnly, ModuleImpl};
-pub use self::loader::{ExtensionBuilder, GlobalInitializer, ModuleLoader, ModuleResolver};
+pub use self::loader::{
+    BuildError, ExtensionBuilder, ExtensionScope, GlobalInitializer, ModuleLoader, ModuleResolver,
+};
 
 mod definition;
 mod loader;

@@ -48,7 +48,8 @@ async fn test_global() {
 
     let (loader, resolver, initalizer) = ExtensionBuilder::new()
         .with_extension(PrinterExtension::new("world"))
-        .build();
+        .build()
+        .unwrap();
 
     rt.set_loader(resolver, loader).await;
 
@@ -76,7 +77,8 @@ async fn test_global_macro() {
     let rt = AsyncRuntime::new().unwrap();
     let (loader, resolver, initializer) = ExtensionBuilder::new()
         .with_extension(PrinterExtension2)
-        .build();
+        .build()
+        .unwrap();
     rt.set_loader(resolver, loader).await;
     let first = AsyncContext::full(&rt).await.unwrap();
     let second = AsyncContext::full(&rt).await.unwrap();

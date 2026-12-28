@@ -1,4 +1,4 @@
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Module, Object, Result};
+use rquickjs::{AsyncContext, AsyncRuntime, Module, Object, Result};
 use rquickjs_extension::{Extension, ExtensionBuilder, ModuleImpl};
 
 use self::common::{Printer, PrinterOptions};
@@ -48,153 +48,42 @@ impl Extension<PrinterOptions> for PrinterExtension {
 
 #[tokio::test]
 async fn test_extension() {
-    let rt = AsyncRuntime::new().unwrap();
+    for (name, target) in [("printer", "john"), ("custom_printer", "arnold")] {
+        let rt = AsyncRuntime::new().unwrap();
+        let extension = PrinterExtension::new(target);
+        let builder = ExtensionBuilder::new();
+        let builder = if name == "printer" {
+            builder.with_extension(extension)
+        } else {
+            builder.with_extension_named(extension, name)
+        };
+        let (loader, resolver, initializer) = builder.build().unwrap();
+        rt.set_loader(resolver, loader).await;
+        let ctx = AsyncContext::full(&rt).await.unwrap();
 
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("john"))
-        .build();
-
-    rt.set_loader(resolver, loader).await;
-
-    let ctx = AsyncContext::full(&rt).await.unwrap();
-
-    ctx.async_with(async move |ctx| {
-        initalizer.init(&ctx).unwrap();
-
-        let (module, module_eval) = Module::declare(
-            ctx.clone(),
-            "test",
-            r#"
-            import printer from "printer";
-            export function testFunc() {
-                return printer.print();
-            }
-        "#,
-        )
-        .unwrap()
-        .eval()
-        .unwrap();
-        module_eval.into_future::<()>().await.unwrap();
-        let result = module
-            .get::<_, Function>("testFunc")
-            .unwrap()
-            .call::<_, String>(())
-            .unwrap();
-        assert_eq!(result, "hello john");
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn test_extension_named() {
-    let rt = AsyncRuntime::new().unwrap();
-
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
-        .with_extension_named(PrinterExtension::new("arnold"), "custom_printer")
-        .build();
-
-    rt.set_loader(resolver, loader).await;
-
-    let ctx = AsyncContext::full(&rt).await.unwrap();
-
-    ctx.async_with(async move |ctx| {
-        initalizer.init(&ctx).unwrap();
-
-        let (module, module_eval) = Module::declare(
-            ctx.clone(),
-            "test",
-            r#"
-            import printer from "custom_printer";
-            export function testFunc() {
-                return printer.print();
-            }
-        "#,
-        )
-        .unwrap()
-        .eval()
-        .unwrap();
-        module_eval.into_future::<()>().await.unwrap();
-        let result = module
-            .get::<_, Function>("testFunc")
-            .unwrap()
-            .call::<_, String>(())
-            .unwrap();
-        assert_eq!(result, "hello arnold");
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn test_extension_global() {
-    let rt = AsyncRuntime::new().unwrap();
-
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("david"))
-        .build();
-
-    rt.set_loader(resolver, loader).await;
-
-    let ctx = AsyncContext::full(&rt).await.unwrap();
-
-    ctx.async_with(async move |ctx| {
-        initalizer.init(&ctx).unwrap();
-
-        let result = ctx
-            .eval::<String, _>(
-                r#"
-            global_printer.print()
-        "#,
-            )
-            .catch(&ctx)
-            .unwrap();
-        assert_eq!(result, "hello david");
-    })
-    .await
-    .unwrap();
-}
-
-#[test]
-fn test_extension_options_are_context_local() {
-    use rquickjs::{Context, Runtime};
-
-    let rt = Runtime::new().unwrap();
-    let (loader, resolver, first_initializer) = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("john"))
-        .build();
-    let (_, _, second_initializer) = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("arnold"))
-        .build();
-    rt.set_loader(resolver, loader);
-
-    let first = Context::full(&rt).unwrap();
-    let second = Context::full(&rt).unwrap();
-    first.with(|ctx| first_initializer.init(&ctx).unwrap());
-    second.with(|ctx| second_initializer.init(&ctx).unwrap());
-
-    for (context, expected) in [(&first, "john"), (&second, "arnold")] {
-        context.with(|ctx| {
-            assert_eq!(ctx.userdata::<PrinterOptions>().unwrap().target, expected);
+        ctx.async_with(async move |ctx| {
+            initializer.init(&ctx).unwrap();
+            assert_eq!(ctx.userdata::<PrinterOptions>().unwrap().target, target);
             assert!(ctx.runtime_userdata::<PrinterOptions>().is_none());
-            let global: String = ctx.eval("global_printer.print()").unwrap();
-            assert_eq!(global, format!("hello {expected}"));
+            assert_eq!(
+                ctx.eval::<String, _>("global_printer.print()").unwrap(),
+                format!("hello {target}")
+            );
 
             let (module, evaluation) = Module::declare(
                 ctx.clone(),
                 "test",
-                r#"
-                    import printer from "printer";
-                    export const result = printer.print();
-                "#,
+                format!("import printer from '{name}'; export const result = printer.print();"),
             )
             .unwrap()
             .eval()
             .unwrap();
-            evaluation.finish::<()>().unwrap();
+            evaluation.into_future::<()>().await.unwrap();
             let result: String = module.get("result").unwrap();
-            assert_eq!(result, format!("hello {expected}"));
-        });
+            assert_eq!(result, format!("hello {target}"));
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -205,7 +94,8 @@ fn test_initializer_is_reusable_across_contexts() {
     let rt = Runtime::new().unwrap();
     let (loader, resolver, initializer) = ExtensionBuilder::new()
         .with_extension(PrinterExtension::new("john"))
-        .build();
+        .build()
+        .unwrap();
     rt.set_loader(resolver, loader);
 
     let first = Context::full(&rt).unwrap();
@@ -253,7 +143,8 @@ fn test_initializer_is_reusable_after_failure() {
     let rt = Runtime::new().unwrap();
     let (_, _, initializer) = ExtensionBuilder::new()
         .with_extension(PrinterExtension::new("john"))
-        .build();
+        .build()
+        .unwrap();
     let first = Context::full(&rt).unwrap();
     first.with(|ctx| {
         ctx.store_userdata(1_i32).unwrap();

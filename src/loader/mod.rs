@@ -1,22 +1,32 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap};
 
 use rquickjs::{
     module::{Module, ModuleDef},
     Ctx, JsLifetime, Object, Result,
 };
 
+pub use self::error::BuildError;
 pub use self::global::GlobalInitializer;
 pub use self::loader::ModuleLoader;
 pub use self::resolver::ModuleResolver;
+pub use self::scope::ExtensionScope;
 use crate::wrapper::{IntoModule, ModuleMeta};
 
+mod error;
 mod global;
 #[allow(clippy::module_inception)]
 mod loader;
 mod resolver;
+mod scope;
 
 type GlobalLoadFn = Box<dyn for<'js> Fn(&Ctx<'js>, &Object<'js>) -> Result<()> + Send + Sync>;
 type ModuleLoadFn = for<'js> fn(Ctx<'js>, Vec<u8>) -> Result<Module<'js>>;
+
+struct ModuleRegistration {
+    name: &'static str,
+    load: ModuleLoadFn,
+    optional_prefix: Option<&'static str>,
+}
 
 fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<Module<'_>> {
     Module::declare_def::<D, _>(ctx, name)
@@ -56,9 +66,8 @@ fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<Module<
 /// ```
 #[derive(Default)]
 pub struct ExtensionBuilder {
-    modules: HashMap<&'static str, ModuleLoadFn>,
+    modules: Vec<ModuleRegistration>,
     globals: Vec<GlobalLoadFn>,
-    names: HashSet<&'static str>,
 }
 
 impl ExtensionBuilder {
@@ -106,6 +115,28 @@ impl ExtensionBuilder {
         self.process_extension(extension, Some(name))
     }
 
+    /// Attach a scope at this point in the initialization order.
+    #[must_use]
+    pub fn with_scope(mut self, scope: ExtensionScope) -> Self {
+        self.add_scope(scope);
+        self
+    }
+
+    /// Attach a scope at this point in the initialization order.
+    pub fn add_scope(&mut self, scope: ExtensionScope) -> &mut Self {
+        let ExtensionScope {
+            builder,
+            optional_prefix,
+        } = scope;
+        self.modules
+            .extend(builder.modules.into_iter().map(|mut module| {
+                module.optional_prefix = optional_prefix;
+                module
+            }));
+        self.globals.extend(builder.globals);
+        self
+    }
+
     fn process_extension<O, M, R>(&mut self, extension: M, name: Option<&'static str>) -> &mut Self
     where
         for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
@@ -127,19 +158,52 @@ impl ExtensionBuilder {
 
         if R::is_module() {
             let name = name.unwrap_or(R::name());
-            self.names.insert(name);
-            self.modules.insert(name, load_module_func::<R>);
+            self.modules.push(ModuleRegistration {
+                name,
+                load: load_module_func::<R>,
+                optional_prefix: None,
+            });
         }
 
         self.globals.push(boxed_globals);
         self
     }
 
-    pub fn build(self) -> (ModuleLoader, ModuleResolver, GlobalInitializer) {
-        (
-            ModuleLoader::new(self.modules),
-            ModuleResolver::new(self.names),
+    /// Build the loader, resolver, and reusable context initializer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::DuplicateName`] if a canonical module name or a name
+    /// introduced by an optional prefix conflicts with another registration.
+    pub fn build(
+        self,
+    ) -> std::result::Result<(ModuleLoader, ModuleResolver, GlobalInitializer), BuildError> {
+        let mut modules = HashMap::new();
+        let mut names = HashMap::new();
+        for module in self.modules {
+            let prefixed = module
+                .optional_prefix
+                .filter(|prefix| !prefix.is_empty())
+                .map(|prefix| format!("{prefix}{}", module.name));
+            for name in std::iter::once(module.name.to_string()).chain(prefixed) {
+                match names.entry(name) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(module.name);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(BuildError::DuplicateName {
+                            name: entry.key().clone(),
+                        });
+                    }
+                }
+            }
+            modules.insert(module.name, module.load);
+        }
+
+        Ok((
+            ModuleLoader::new(modules),
+            ModuleResolver::new(names),
             GlobalInitializer::new(self.globals),
-        )
+        ))
     }
 }
