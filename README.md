@@ -23,6 +23,10 @@ struct UserExtension(UserOptions);
 impl Extension<UserOptions> for UserExtension {
     type Implementation = ModuleImpl<UserOptions>;
 
+    fn id() -> &'static str {
+        "user"
+    }
+
     fn implementation() -> &'static Self::Implementation {
         &ModuleImpl {
             name: "user",
@@ -74,6 +78,16 @@ The initializer is reusable across contexts. Each call clones options into conte
 
 Globals callbacks receive options directly; those options enter userdata only after the callback succeeds. Initialize all extensions before importing modules or running user code. Initialization follows registration order, is not guaranteed to be idempotent, and can leave a context partially initialized on failure.
 
+## Required extensions
+
+Every extension declares a stable `Extension::id()`, independent of its module import name. List required identities in its implementation:
+
+```rust
+fn required_extensions() -> &'static [&'static str] {
+    &["buffer", "stream-web"]
+}
+```
+
 ## Scoped names
 
 Apply an optional prefix to a group without affecting other registrations:
@@ -102,7 +116,7 @@ use rquickjs::{Object, Result};
 use rquickjs_extension::{globals_only, Extension, GlobalsOnly};
 
 struct HelloExtension;
-globals_only!(HelloExtension, |globals| {
+globals_only!(HelloExtension, "hello", |globals| {
     globals.set("hello", "world")?;
     Ok(())
 });

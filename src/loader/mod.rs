@@ -1,4 +1,4 @@
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use rquickjs::{
     module::{Module, ModuleDef},
@@ -28,6 +28,13 @@ struct ModuleRegistration {
     optional_prefix: Option<&'static str>,
 }
 
+struct ExtensionRegistration {
+    id: &'static str,
+    required_extensions: &'static [&'static str],
+    module: Option<ModuleRegistration>,
+    globals: GlobalLoadFn,
+}
+
 fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<Module<'_>> {
     Module::declare_def::<D, _>(ctx, name)
 }
@@ -45,6 +52,10 @@ fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<Module<
 ///
 /// impl Extension for MyExtension {
 ///     type Implementation = ModuleImpl<()>;
+///
+///     fn id() -> &'static str {
+///         "my-extension"
+///     }
 ///
 ///     fn implementation() -> &'static Self::Implementation {
 ///         &ModuleImpl {
@@ -66,8 +77,7 @@ fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<Module<
 /// ```
 #[derive(Default)]
 pub struct ExtensionBuilder {
-    modules: Vec<ModuleRegistration>,
-    globals: Vec<GlobalLoadFn>,
+    registrations: Vec<ExtensionRegistration>,
 }
 
 impl ExtensionBuilder {
@@ -128,12 +138,13 @@ impl ExtensionBuilder {
             builder,
             optional_prefix,
         } = scope;
-        self.modules
-            .extend(builder.modules.into_iter().map(|mut module| {
-                module.optional_prefix = optional_prefix;
-                module
+        self.registrations
+            .extend(builder.registrations.into_iter().map(|mut registration| {
+                if let Some(module) = &mut registration.module {
+                    module.optional_prefix = optional_prefix;
+                }
+                registration
             }));
-        self.globals.extend(builder.globals);
         self
     }
 
@@ -156,54 +167,68 @@ impl ExtensionBuilder {
         // Box the closure with explicit lifetime bounds
         let boxed_globals: GlobalLoadFn = Box::new(globals_fn);
 
-        if R::is_module() {
-            let name = name.unwrap_or(R::name());
-            self.modules.push(ModuleRegistration {
-                name,
+        let module = if R::is_module() {
+            Some(ModuleRegistration {
+                name: name.unwrap_or(R::name()),
                 load: load_module_func::<R>,
                 optional_prefix: None,
-            });
-        }
-
-        self.globals.push(boxed_globals);
+            })
+        } else {
+            None
+        };
+        self.registrations.push(ExtensionRegistration {
+            id: M::id(),
+            required_extensions: M::required_extensions(),
+            module,
+            globals: boxed_globals,
+        });
         self
     }
 
     /// Build the loader, resolver, and reusable context initializer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BuildError::DuplicateName`] if a canonical module name or a name
-    /// introduced by an optional prefix conflicts with another registration.
     pub fn build(
         self,
     ) -> std::result::Result<(ModuleLoader, ModuleResolver, GlobalInitializer), BuildError> {
         let mut modules = HashMap::new();
         let mut names = HashMap::new();
-        for module in self.modules {
-            let prefixed = module
-                .optional_prefix
-                .filter(|prefix| !prefix.is_empty())
-                .map(|prefix| format!("{prefix}{}", module.name));
-            for name in std::iter::once(module.name.to_string()).chain(prefixed) {
-                match names.entry(name) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(module.name);
-                    }
-                    Entry::Occupied(entry) => {
-                        return Err(BuildError::DuplicateName {
-                            name: entry.key().clone(),
-                        });
-                    }
+        let mut extension_ids = HashSet::with_capacity(self.registrations.len());
+        let mut globals = Vec::with_capacity(self.registrations.len());
+        for registration in self.registrations {
+            for &required in registration.required_extensions {
+                if !extension_ids.contains(required) {
+                    return Err(BuildError::MissingRequiredExtension {
+                        extension_id: registration.id,
+                        required_extension_id: required,
+                    });
                 }
             }
-            modules.insert(module.name, module.load);
+            if let Some(module) = registration.module {
+                let prefixed = module
+                    .optional_prefix
+                    .filter(|prefix| !prefix.is_empty())
+                    .map(|prefix| format!("{prefix}{}", module.name));
+                for name in std::iter::once(module.name.to_string()).chain(prefixed) {
+                    match names.entry(name) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(module.name);
+                        }
+                        Entry::Occupied(entry) => {
+                            return Err(BuildError::DuplicateName {
+                                name: entry.key().clone(),
+                            });
+                        }
+                    }
+                }
+                modules.insert(module.name, module.load);
+            }
+            extension_ids.insert(registration.id);
+            globals.push(registration.globals);
         }
 
         Ok((
             ModuleLoader::new(modules),
             ModuleResolver::new(names),
-            GlobalInitializer::new(self.globals),
+            GlobalInitializer::new(globals),
         ))
     }
 }

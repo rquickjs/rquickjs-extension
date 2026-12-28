@@ -36,6 +36,10 @@ use rquickjs::{
 /// impl Extension<MyExtensionOptions> for MyExtension {
 ///     type Implementation = ModuleImpl<MyExtensionOptions>;
 ///
+///     fn id() -> &'static str {
+///         "my-extension"
+///     }
+///
 ///     fn implementation() -> &'static Self::Implementation {
 ///         &ModuleImpl {
 ///             declare: |decl| {
@@ -63,12 +67,23 @@ use rquickjs::{
 pub trait Extension<O = ()> {
     type Implementation: ExtensionType<O>;
 
+    /// Stable extension identity used to resolve requirements.
+    ///
+    /// This is independent of module import names, registration renames, and
+    /// optional prefixes.
+    fn id() -> &'static str;
+
     /// Initialize globals using the supplied context-specific options.
     ///
     /// These options are stored in context userdata after this callback
     /// succeeds.
     fn globals(_globals: &Object<'_>, _options: &O) -> Result<()> {
         Ok(())
+    }
+
+    /// Extension identities that must be registered before this extension.
+    fn required_extensions() -> &'static [&'static str] {
+        &[]
     }
 
     fn implementation() -> &'static Self::Implementation;

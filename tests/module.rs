@@ -22,6 +22,10 @@ impl PrinterExtension {
 impl Extension<PrinterOptions> for PrinterExtension {
     type Implementation = ModuleImpl<PrinterOptions>;
 
+    fn id() -> &'static str {
+        "printer-extension"
+    }
+
     fn implementation() -> &'static Self::Implementation {
         &ModuleImpl {
             declare: |decl| {

@@ -22,6 +22,10 @@ impl PrinterExtension {
 impl Extension<PrinterOptions> for PrinterExtension {
     type Implementation = GlobalsOnly;
 
+    fn id() -> &'static str {
+        "printer-extension"
+    }
+
     fn implementation() -> &'static Self::Implementation {
         &GlobalsOnly
     }
@@ -38,7 +42,7 @@ impl Extension<PrinterOptions> for PrinterExtension {
 }
 
 struct PrinterExtension2;
-globals_only!(PrinterExtension2, |globals| {
+globals_only!(PrinterExtension2, "printer-global", |globals| {
     globals.set("global_printer", Printer::new("emile".to_string()))?;
     Ok(())
 });

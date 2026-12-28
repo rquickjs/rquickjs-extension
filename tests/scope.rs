@@ -11,6 +11,10 @@ struct Native;
 impl Extension for Native {
     type Implementation = ModuleImpl;
 
+    fn id() -> &'static str {
+        "native"
+    }
+
     fn implementation() -> &'static Self::Implementation {
         &ModuleImpl {
             name: "native",
@@ -33,6 +37,10 @@ struct Global(&'static str);
 
 impl Extension<String> for Global {
     type Implementation = GlobalsOnly;
+
+    fn id() -> &'static str {
+        "global"
+    }
 
     fn implementation() -> &'static Self::Implementation {
         &GlobalsOnly
