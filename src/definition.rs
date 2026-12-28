@@ -5,13 +5,16 @@ use rquickjs::{
 
 /// A trait for defining an extension with options.
 ///
+/// Options registered with [`ExtensionBuilder`](crate::ExtensionBuilder) must
+/// implement [`Clone`] so the same initializer can install them in multiple contexts.
+///
 /// # Example
 ///
 /// ```
 /// use rquickjs::{Ctx, JsLifetime, Object, Result};
 /// use rquickjs_extension::{Extension, ModuleImpl};
 ///
-/// #[derive(JsLifetime, Debug)]
+/// #[derive(Clone, JsLifetime, Debug)]
 /// struct MyExtensionOptions {
 ///     user: String,
 /// }

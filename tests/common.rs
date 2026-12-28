@@ -19,7 +19,7 @@ impl Printer {
     }
 }
 
-#[derive(JsLifetime, Debug)]
+#[derive(Clone, JsLifetime, Debug)]
 pub struct PrinterOptions {
     pub target: String,
 }

@@ -15,14 +15,17 @@ mod global;
 mod loader;
 mod resolver;
 
-type GlobalLoadFn = Box<dyn for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> Result<()> + Send + Sync>;
+type GlobalLoadFn = Box<dyn for<'js> Fn(&Ctx<'js>, &Object<'js>) -> Result<()> + Send + Sync>;
 type ModuleLoadFn = for<'js> fn(Ctx<'js>, Vec<u8>) -> Result<Module<'js>>;
 
 fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<Module<'_>> {
     Module::declare_def::<D, _>(ctx, name)
 }
 
-/// Builder to create a [`ModuleLoader`], [`ModuleResolver`] and [`GlobalInitializer`]
+/// Builder to create a [`ModuleLoader`], [`ModuleResolver`] and [`GlobalInitializer`].
+///
+/// Extension options must implement [`Clone`]; each context receives a clone when
+/// initialized, allowing the global initializer to be reused across contexts.
 ///
 /// # Example
 /// ```rust
@@ -66,7 +69,7 @@ impl ExtensionBuilder {
     #[must_use]
     pub fn with_extension<O, M, R>(mut self, extension: M) -> Self
     where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
+        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
         R: ModuleDef + ModuleMeta,
         M: IntoModule<O, R>,
     {
@@ -77,7 +80,7 @@ impl ExtensionBuilder {
     #[must_use]
     pub fn with_extension_named<O, M, R>(mut self, extension: M, name: &'static str) -> Self
     where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
+        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
         R: ModuleDef + ModuleMeta,
         M: IntoModule<O, R>,
     {
@@ -87,7 +90,7 @@ impl ExtensionBuilder {
 
     pub fn add_extension<O, M, R>(&mut self, extension: M) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
+        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
         R: ModuleDef + ModuleMeta,
         M: IntoModule<O, R>,
     {
@@ -96,7 +99,7 @@ impl ExtensionBuilder {
 
     pub fn add_extension_named<O, M, R>(&mut self, extension: M, name: &'static str) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
+        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
         R: ModuleDef + ModuleMeta,
         M: IntoModule<O, R>,
     {
@@ -105,7 +108,7 @@ impl ExtensionBuilder {
 
     fn process_extension<O, M, R>(&mut self, extension: M, name: Option<&'static str>) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
+        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
         R: ModuleDef + ModuleMeta,
         M: IntoModule<O, R>,
     {
@@ -113,9 +116,9 @@ impl ExtensionBuilder {
 
         // Create a new closure that explicitly captures 'js lifetime
         let globals_fn = move |ctx: &Ctx<'_>, globals: &Object<'_>| {
-            let globals_fn = M::globals;
-            globals_fn(globals, &o)?;
-            let _ = ctx.store_userdata(o);
+            let options = o.clone();
+            M::globals(globals, &options)?;
+            ctx.store_userdata(options)?;
             Ok(())
         };
 

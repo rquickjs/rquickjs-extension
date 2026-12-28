@@ -4,15 +4,15 @@ repository = "https://github.com/rquickjs/rquickjs-extension"
 description = "An extension system for rquickjs"
 license = "MIT"
 authors = [
-  "Emile Fugulin <code@efugulin.com>",
-  "Richard Davison <richard.davison1@gmail.com>",
+    "Emile Fugulin <code@efugulin.com>",
+    "Richard Davison <richard.davison1@gmail.com>",
 ]
 version = "0.0.3"
 edition = "2021"
 
 [dependencies]
-rquickjs = { version = "0.9", features = ["loader"] }
+rquickjs = { version = "0.15", features = ["loader"] }
 
 [dev-dependencies]
-rquickjs = { version = "0.9", features = ["futures", "macro", "parallel"] }
+rquickjs = { version = "0.15", features = ["futures", "macro", "parallel"] }
 tokio = { version = "1", features = ["full"] }

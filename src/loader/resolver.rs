@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use rquickjs::{
-    loader::{BuiltinResolver, Resolver},
+    loader::{BuiltinResolver, ImportAttributes, Resolver},
     Ctx, Result,
 };
 
@@ -23,7 +23,13 @@ impl ModuleResolver {
 }
 
 impl Resolver for ModuleResolver {
-    fn resolve(&mut self, ctx: &Ctx<'_>, base: &str, name: &str) -> Result<String> {
-        self.inner.resolve(ctx, base, name)
+    fn resolve<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        attributes: Option<ImportAttributes<'js>>,
+    ) -> Result<String> {
+        self.inner.resolve(ctx, base, name, attributes)
     }
 }

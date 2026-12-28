@@ -14,27 +14,41 @@ For example, a `fetch` extension could set a global `fetch` function and have as
 If you are a consumer of extensions created using that crate, here is how you can import them in your runtime.
 
 ```rust
-use rquickjs::AsyncRuntime;
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt};
 use rquickjs_extension::ExtensionBuilder;
 
 #[tokio::main]
 async fn main() {
     let rt = AsyncRuntime::new().unwrap();
 
-    let (loader, resolver, initalizer) = ExtensionBuilder::new().with_module(MyExtension).build();
+    let (loader, resolver, initializer) = ExtensionBuilder::new().with_extension(MyExtension).build();
 
     rt.set_loader(resolver, loader).await;
 
     let ctx = AsyncContext::full(&rt).await.unwrap();
 
-    async_with!(ctx => |ctx| {
-        if let Err(err) = initalizer.init(&ctx).catch(&ctx){
+    ctx.async_with(async move |ctx| {
+        if let Err(err) = initializer.init(&ctx).catch(&ctx) {
             eprintln!("{:?}", err);
         }
     })
-    .await;
+    .await.unwrap();
 }
 ```
+
+### Reusing the initializer
+
+`GlobalInitializer::init(&self, ctx)` borrows the initializer, so the same value
+can initialize multiple contexts. Call it in each context before running user code.
+Each call clones the configured options, installs the globals, and stores those
+options in that context's userdata. Module registrations can be loaded by each
+context through the shared runtime loader.
+
+Options must implement `Clone` in addition to the existing bounds. Cloning follows
+the options type's semantics: owned values can be independent, while resources
+wrapped in `Arc` remain deliberately shared. Global callbacks run on every call;
+reinitializing the same context is not guaranteed to be idempotent. A failed call
+can leave that context partially initialized, but does not consume the initializer.
 
 ## Creating extensions
 
@@ -44,7 +58,7 @@ For the base case, replace the `ModuleDef` by an implementation of `Extension`.
 use rquickjs::{Ctx, JsLifetime, Object, Result};
 use rquickjs_extension::{Extension, ModuleImpl};
 
-#[derive(JsLifetime, Debug)]
+#[derive(Clone, JsLifetime, Debug)]
 struct MyExtensionOptions {
     user: String,
 }
@@ -130,7 +144,7 @@ impl Extension for MyExtension {
 You can also use the macro for a simpler experience:
 
 ```rust
-use rquickjs_module::globals_only;
+use rquickjs_extension::globals_only;
 
 struct MyExtension;
 globals_only!(MyExtension, |globals| {

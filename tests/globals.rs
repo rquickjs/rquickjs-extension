@@ -1,4 +1,4 @@
-use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Object, Result};
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Object, Result};
 use rquickjs_extension::{globals_only, Extension, ExtensionBuilder, GlobalsOnly};
 
 use self::common::{Printer, PrinterOptions};
@@ -54,36 +54,40 @@ async fn test_global() {
 
     let ctx = AsyncContext::full(&rt).await.unwrap();
 
-    async_with!(ctx => |ctx| {
+    ctx.async_with(async move |ctx| {
         initalizer.init(&ctx).unwrap();
 
-        let result = ctx.eval::<String,_>(r#"
+        let result = ctx
+            .eval::<String, _>(
+                r#"
             global_printer.print()
-        "#).catch(&ctx).unwrap();
+        "#,
+            )
+            .catch(&ctx)
+            .unwrap();
         assert_eq!(result, "hello world");
     })
-    .await;
+    .await
+    .unwrap();
 }
 
-// Enable once https://github.com/DelSkayn/rquickjs/pull/395 is merged
-// #[tokio::test]
-// async fn test_global_macro() {
-//     let rt = AsyncRuntime::new().unwrap();
+#[tokio::test]
+async fn test_global_macro() {
+    let rt = AsyncRuntime::new().unwrap();
+    let (loader, resolver, initializer) = ExtensionBuilder::new()
+        .with_extension(PrinterExtension2)
+        .build();
+    rt.set_loader(resolver, loader).await;
+    let first = AsyncContext::full(&rt).await.unwrap();
+    let second = AsyncContext::full(&rt).await.unwrap();
 
-//     let (loader, resolver, initalizer) =
-//         ModuleLoader::builder().with_module(PrinterModule2).build();
-
-//     rt.set_loader(resolver, loader).await;
-
-//     let ctx = AsyncContext::full(&rt).await.unwrap();
-
-//     async_with!(ctx => |ctx| {
-//         initalizer.init(&ctx).unwrap();
-
-//         let result = ctx.eval::<String,_>(r#"
-//             global_printer.print()
-//         "#).catch(&ctx).unwrap();
-//         assert_eq!(result, "hello emile");
-//     })
-//     .await;
-// }
+    for context in [&first, &second] {
+        context
+            .with(|ctx| {
+                initializer.init(&ctx).unwrap();
+                let result: String = ctx.eval("global_printer.print()").catch(&ctx).unwrap();
+                assert_eq!(result, "hello emile");
+            })
+            .await;
+    }
+}

@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use rquickjs::{loader::Loader, Ctx, Error, Module, Result};
+use rquickjs::{
+    loader::{ImportAttributes, Loader},
+    Ctx, Error, Module, Result,
+};
 
 use super::ModuleLoadFn;
 
@@ -17,10 +20,15 @@ impl ModuleLoader {
 }
 
 impl Loader for ModuleLoader {
-    fn load<'js>(&mut self, ctx: &Ctx<'js>, path: &str) -> Result<Module<'js>> {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        path: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> Result<Module<'js>> {
         let load = self
             .modules
-            .remove(path)
+            .get(path)
             .ok_or_else(|| Error::new_loading(path))?;
 
         (load)(ctx.clone(), Vec::from(path))
