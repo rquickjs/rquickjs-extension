@@ -1,6 +1,6 @@
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
-    Ctx, JsLifetime, Result,
+    Ctx, Exception, JsLifetime, Result,
 };
 
 use super::{IntoModule, ModuleMeta};
@@ -48,7 +48,15 @@ where
 
     fn evaluate<'a>(ctx: &Ctx<'a>, exports: &Exports<'a>) -> Result<()> {
         let module_impl = T::implementation();
-        let options = ctx.userdata::<O>().unwrap();
+        let options = ctx.userdata::<O>().ok_or_else(|| {
+            Exception::throw_reference(
+                ctx,
+                &format!(
+                    "Missing options for extension module `{}`; call GlobalInitializer::init() in this context before importing modules",
+                    module_impl.name
+                ),
+            )
+        })?;
         (module_impl.evaluate)(ctx, exports, &options)
     }
 }

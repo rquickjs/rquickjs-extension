@@ -137,6 +137,36 @@ fn test_initializer_is_reusable_across_contexts() {
 }
 
 #[test]
+fn test_import_before_initialization_returns_a_javascript_error() {
+    use rquickjs::{Context, Promise, Runtime};
+
+    let rt = Runtime::new().unwrap();
+    let (loader, resolver, _) = ExtensionBuilder::new()
+        .with_extension(PrinterExtension::new("john"))
+        .build()
+        .unwrap();
+    rt.set_loader(resolver, loader);
+    let context = Context::full(&rt).unwrap();
+
+    context.with(|ctx| {
+        let import: Promise = ctx
+            .eval(
+                r#"
+            import("printer").then(
+                () => "unexpected success",
+                error => error.toString()
+            )
+        "#,
+            )
+            .unwrap();
+        let message: String = import.finish().unwrap();
+        assert!(message.starts_with("ReferenceError:"), "{message}");
+        assert!(message.contains("printer"), "{message}");
+        assert!(message.contains("GlobalInitializer::init()"), "{message}");
+    });
+}
+
+#[test]
 fn test_initializer_is_reusable_after_failure() {
     use rquickjs::{Context, Error, Runtime};
 
