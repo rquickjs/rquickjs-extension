@@ -31,6 +31,7 @@ impl Extension<PrinterOptions> for PrinterExtension {
     }
 
     fn globals(globals: &Object<'_>, options: &PrinterOptions) -> Result<()> {
+        assert!(globals.ctx().userdata::<PrinterOptions>().is_none());
         globals.set("global_printer", Printer::new(options.target.clone()))?;
         Ok(())
     }

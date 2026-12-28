@@ -41,6 +41,8 @@ impl Extension<PrinterOptions> for PrinterExtension {
     }
 
     fn globals(globals: &Object<'_>, options: &PrinterOptions) -> Result<()> {
+        // On a fresh context, options are passed directly, not installed before setup.
+        assert!(globals.ctx().userdata::<PrinterOptions>().is_none());
         globals.set("global_printer", Printer::new(options.target.clone()))?;
         Ok(())
     }
@@ -181,6 +183,7 @@ fn test_initializer_is_reusable_after_failure() {
         let guard = ctx.userdata::<i32>().unwrap();
         assert!(matches!(initializer.init(&ctx), Err(Error::UserData(_))));
         assert!(ctx.userdata::<PrinterOptions>().is_none());
+        assert!(ctx.globals().contains_key("global_printer").unwrap());
         drop(guard);
     });
 

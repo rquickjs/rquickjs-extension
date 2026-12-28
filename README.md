@@ -72,7 +72,7 @@ The initializer is reusable across contexts. Each call clones options into conte
 
 **Options are keyed by their Rust type.** Use a distinct options type for each configured extension, across all scopes. Registering the same type more than once overwrites its options in that context. Different configurations of the same extension under separate module names are therefore not supported safely.
 
-Initialization follows registration order, is not guaranteed to be idempotent, and can leave a context partially initialized on failure.
+Globals callbacks receive options directly; those options enter userdata only after the callback succeeds. Initialize all extensions before importing modules or running user code. Initialization follows registration order, is not guaranteed to be idempotent, and can leave a context partially initialized on failure.
 
 ## Scoped names
 

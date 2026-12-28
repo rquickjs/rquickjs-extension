@@ -12,7 +12,7 @@ impl GlobalInitializer {
         Self { globals }
     }
 
-    /// Initialize a context with a fresh clone of each extension's options.
+    /// Initialize a context with a clone of each extension's options.
     ///
     /// The initializer can be reused for other contexts. This does not make
     /// repeated initialization of the same context idempotent; global callbacks

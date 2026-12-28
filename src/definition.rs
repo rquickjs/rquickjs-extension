@@ -63,6 +63,10 @@ use rquickjs::{
 pub trait Extension<O = ()> {
     type Implementation: ExtensionType<O>;
 
+    /// Initialize globals using the supplied context-specific options.
+    ///
+    /// These options are stored in context userdata after this callback
+    /// succeeds.
     fn globals(_globals: &Object<'_>, _options: &O) -> Result<()> {
         Ok(())
     }
