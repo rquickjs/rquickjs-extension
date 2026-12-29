@@ -1,108 +1,65 @@
 use rquickjs::{
     module::{Declarations, Exports},
-    Ctx, Object, Result,
+    Ctx, Result,
 };
 
-/// A trait for defining an extension with options.
+use crate::Installation;
+
+/// A configured extension with an optional JavaScript module and owned installation.
 ///
 /// Options registered with [`ExtensionBuilder`](crate::ExtensionBuilder) must
-/// implement [`Clone`] so the same initializer can install them in multiple contexts.
-///
-/// # Example
+/// implement `Clone + JsLifetime + Send + Sync + 'static`. They are cloned into
+/// each initialized context after its installation callback succeeds.
 ///
 /// ```
-/// use rquickjs::{Ctx, JsLifetime, Object, Result};
-/// use rquickjs_extension::{Extension, ModuleImpl};
+/// use rquickjs_extension::{Extension, Module};
 ///
-/// #[derive(Clone, JsLifetime, Debug)]
-/// struct MyExtensionOptions {
-///     user: String,
-/// }
+/// struct Greeting;
+/// impl Extension for Greeting {
+///     fn id() -> &'static str { "greeting" }
 ///
-/// struct MyExtension {
-///     options: MyExtensionOptions,
-/// }
-///
-/// impl MyExtension {
-///     pub fn new<T: Into<String>>(user: T) -> Self {
-///         Self {
-///             options: MyExtensionOptions {
-///                 user: user.into(),
-///             },
-///         }
-///     }
-/// }
-///
-/// impl Extension<MyExtensionOptions> for MyExtension {
-///     type Implementation = ModuleImpl<MyExtensionOptions>;
-///
-///     fn id() -> &'static str {
-///         "my-extension"
-///     }
-///
-///     fn implementation() -> &'static Self::Implementation {
-///         &ModuleImpl {
-///             declare: |decl| {
-///                 decl.declare("user")?;
+///     fn module() -> Option<&'static Module> {
+///         Some(&Module {
+///             name: "greeting",
+///             declare: |decl| { decl.declare("message")?; Ok(()) },
+///             evaluate: |_, exports, _| {
+///                 exports.export("message", "hello")?;
 ///                 Ok(())
 ///             },
-///             evaluate: |ctx, exports, options| {
-///                 exports.export("user", options.user.clone())?;
-///                 Ok(())
-///             },
-///             name: "my-module",
-///         }
+///         })
 ///     }
 ///
-///     fn options(self) -> MyExtensionOptions {
-///         self.options
-///     }
-///
-///     fn globals(globals: &Object<'_>, options: &MyExtensionOptions) -> Result<()> {
-///         globals.set("user", options.user.clone())?;
-///         Ok(())
-///     }
+///     fn options(self) {}
 /// }
 /// ```
 pub trait Extension<O = ()> {
-    type Implementation: ExtensionType<O>;
-
-    /// Stable extension identity used to resolve requirements.
-    ///
-    /// This is independent of module import names, registration renames, and
-    /// optional prefixes.
+    /// Stable prerequisite identity, independent of module import names.
     fn id() -> &'static str;
 
-    /// Initialize globals using the supplied context-specific options.
-    ///
-    /// These options are stored in context userdata after this callback
-    /// succeeds.
-    fn globals(_globals: &Object<'_>, _options: &O) -> Result<()> {
-        Ok(())
+    /// Optional static module metadata. Returning `None` registers no import name.
+    fn module() -> Option<&'static Module<O>> {
+        None
     }
 
-    /// Extension identities that must be registered before this extension.
+    /// Construct dormant Rust installation state, once per installation.
+    ///
+    /// This factory runs during `install` or `async_install`, not `build`. Acquire
+    /// resources in `Installation::setup` / `Installation::async_setup`, not
+    /// here, so capability and hook-conflict checks happen before setup. Runtime
+    /// setup has no context; create JS values only in `init_context`.
+    fn installation(_options: &O) -> impl Installation<O> + 'static {}
+
+    /// Extension IDs that must be registered earlier, across all scopes.
     fn required_extensions() -> &'static [&'static str] {
         &[]
     }
 
-    fn implementation() -> &'static Self::Implementation;
-
     fn options(self) -> O;
 }
 
-/// Marker trait for implementation types
-pub trait ExtensionType<T> {}
-
-/// Implementation type when you only need to define globals
-pub struct GlobalsOnly;
-impl<T> ExtensionType<T> for GlobalsOnly {}
-
-/// Implementation type when you need to define a module and
-/// optionally globals.
-pub struct ModuleImpl<O = ()> {
+/// Static JavaScript module metadata. `name` is an import name, not an extension ID.
+pub struct Module<O = ()> {
     pub declare: fn(&Declarations) -> Result<()>,
     pub evaluate: for<'js> fn(&Ctx<'js>, &Exports<'js>, &O) -> Result<()>,
     pub name: &'static str,
 }
-impl<T> ExtensionType<T> for ModuleImpl<T> {}

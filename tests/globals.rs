@@ -1,5 +1,7 @@
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Object, Result};
-use rquickjs_extension::{globals_only, Extension, ExtensionBuilder, GlobalsOnly};
+use rquickjs::{CatchResultExt, Context, Runtime};
+use rquickjs_extension::{
+    globals_only, ContextInstallation, Extension, ExtensionBuilder, Installation,
+};
 
 use self::common::{Printer, PrinterOptions};
 
@@ -20,24 +22,21 @@ impl PrinterExtension {
 }
 
 impl Extension<PrinterOptions> for PrinterExtension {
-    type Implementation = GlobalsOnly;
-
     fn id() -> &'static str {
         "printer-extension"
-    }
-
-    fn implementation() -> &'static Self::Implementation {
-        &GlobalsOnly
     }
 
     fn options(self) -> PrinterOptions {
         self.options
     }
 
-    fn globals(globals: &Object<'_>, options: &PrinterOptions) -> Result<()> {
-        assert!(globals.ctx().userdata::<PrinterOptions>().is_none());
-        globals.set("global_printer", Printer::new(options.target.clone()))?;
-        Ok(())
+    fn installation(_: &PrinterOptions) -> impl Installation<PrinterOptions> + 'static {
+        ContextInstallation::new(|ctx, options: &PrinterOptions| {
+            let globals = ctx.globals();
+            assert!(ctx.userdata::<PrinterOptions>().is_none());
+            globals.set("global_printer", Printer::new(options.target.clone()))?;
+            Ok(())
+        })
     }
 }
 
@@ -47,54 +46,44 @@ globals_only!(PrinterExtension2, "printer-global", |globals| {
     Ok(())
 });
 
-#[tokio::test]
-async fn test_global() {
-    let rt = AsyncRuntime::new().unwrap();
-
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
+#[test]
+fn test_global() {
+    let rt = Runtime::new().unwrap();
+    let extensions = ExtensionBuilder::new()
         .with_extension(PrinterExtension::new("world"))
         .build()
         .unwrap();
+    let mut owner = extensions.install(&rt).unwrap();
+    let context = Context::full(&rt).unwrap();
+    owner.init_context(&context).unwrap();
 
-    rt.set_loader(resolver, loader).await;
-
-    let ctx = AsyncContext::full(&rt).await.unwrap();
-
-    ctx.async_with(async move |ctx| {
-        initalizer.init(&ctx).unwrap();
-
+    context.with(|ctx| {
         let result = ctx
-            .eval::<String, _>(
-                r#"
-            global_printer.print()
-        "#,
-            )
+            .eval::<String, _>("global_printer.print()")
             .catch(&ctx)
             .unwrap();
         assert_eq!(result, "hello world");
-    })
-    .await
-    .unwrap();
+    });
+    owner.shutdown().unwrap();
 }
 
-#[tokio::test]
-async fn test_global_macro() {
-    let rt = AsyncRuntime::new().unwrap();
-    let (loader, resolver, initializer) = ExtensionBuilder::new()
+#[test]
+fn test_global_macro() {
+    let rt = Runtime::new().unwrap();
+    let extensions = ExtensionBuilder::new()
         .with_extension(PrinterExtension2)
         .build()
         .unwrap();
-    rt.set_loader(resolver, loader).await;
-    let first = AsyncContext::full(&rt).await.unwrap();
-    let second = AsyncContext::full(&rt).await.unwrap();
+    let mut owner = extensions.install(&rt).unwrap();
+    let first = Context::full(&rt).unwrap();
+    let second = Context::full(&rt).unwrap();
 
     for context in [&first, &second] {
-        context
-            .with(|ctx| {
-                initializer.init(&ctx).unwrap();
-                let result: String = ctx.eval("global_printer.print()").catch(&ctx).unwrap();
-                assert_eq!(result, "hello emile");
-            })
-            .await;
+        owner.init_context(context).unwrap();
+        context.with(|ctx| {
+            let result: String = ctx.eval("global_printer.print()").catch(&ctx).unwrap();
+            assert_eq!(result, "hello emile");
+        });
     }
+    owner.shutdown().unwrap();
 }

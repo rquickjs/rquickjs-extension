@@ -1,12 +1,11 @@
-use rquickjs::{Object, Result};
 use rquickjs_extension::{
-    globals_only, BuildError, Extension, ExtensionBuilder, ExtensionScope, GlobalsOnly, ModuleImpl,
+    globals_only, BuildError, Extension, ExtensionBuilder, ExtensionScope, Module,
 };
 
 struct Native<const REQUIRES: bool>;
 
 impl<const REQUIRES: bool> Native<REQUIRES> {
-    const MODULE: ModuleImpl = ModuleImpl {
+    const MODULE: Module = Module {
         name: if REQUIRES { "consumer" } else { "provider" },
         declare: |_| Ok(()),
         evaluate: |_, _, _| panic!("requirements must not evaluate modules"),
@@ -14,8 +13,6 @@ impl<const REQUIRES: bool> Native<REQUIRES> {
 }
 
 impl<const REQUIRES: bool> Extension for Native<REQUIRES> {
-    type Implementation = ModuleImpl;
-
     fn id() -> &'static str {
         if REQUIRES {
             "consumer-extension"
@@ -24,8 +21,8 @@ impl<const REQUIRES: bool> Extension for Native<REQUIRES> {
         }
     }
 
-    fn implementation() -> &'static Self::Implementation {
-        &Self::MODULE
+    fn module() -> Option<&'static Module> {
+        Some(&Self::MODULE)
     }
 
     fn required_extensions() -> &'static [&'static str] {
@@ -45,14 +42,8 @@ globals_only!(GlobalProvider, "provider-extension", |_globals| { Ok(()) });
 struct GlobalConsumer<const SELF: bool>;
 
 impl<const SELF: bool> Extension for GlobalConsumer<SELF> {
-    type Implementation = GlobalsOnly;
-
     fn id() -> &'static str {
         "global-consumer"
-    }
-
-    fn implementation() -> &'static Self::Implementation {
-        &GlobalsOnly
     }
 
     fn required_extensions() -> &'static [&'static str] {

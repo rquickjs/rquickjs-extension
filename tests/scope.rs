@@ -1,22 +1,21 @@
 use rquickjs::{
-    loader::{BuiltinLoader, BuiltinResolver, Resolver},
-    Context, Ctx, Error, Module, Object, Result, Runtime,
+    loader::{BuiltinLoader, BuiltinResolver},
+    Context, Ctx, Module as JsModule, Object, Promise, Runtime,
 };
 use rquickjs_extension::{
-    BuildError, Extension, ExtensionBuilder, ExtensionScope, GlobalsOnly, ModuleImpl,
+    BuildError, ContextInstallation, Extension, ExtensionBuilder, ExtensionScope, Installation,
+    Module,
 };
 
 struct Native;
 
 impl Extension for Native {
-    type Implementation = ModuleImpl;
-
     fn id() -> &'static str {
         "native"
     }
 
-    fn implementation() -> &'static Self::Implementation {
-        &ModuleImpl {
+    fn module() -> Option<&'static Module> {
+        Some(&Module {
             name: "native",
             declare: |declarations| {
                 declarations.declare("token")?;
@@ -27,7 +26,7 @@ impl Extension for Native {
                 exports.export("token", Object::new(ctx.clone())?)?;
                 Ok(())
             },
-        }
+        })
     }
 
     fn options(self) {}
@@ -36,32 +35,29 @@ impl Extension for Native {
 struct Global(&'static str);
 
 impl Extension<String> for Global {
-    type Implementation = GlobalsOnly;
-
     fn id() -> &'static str {
         "global"
-    }
-
-    fn implementation() -> &'static Self::Implementation {
-        &GlobalsOnly
     }
 
     fn options(self) -> String {
         self.0.to_string()
     }
 
-    fn globals(globals: &Object<'_>, options: &String) -> Result<()> {
-        let mut order = globals
-            .get::<_, Option<String>>("initialization")?
-            .unwrap_or_default();
-        order.push_str(options);
-        order.push(';');
-        globals.set("initialization", order)
+    fn installation(_: &String) -> impl Installation<String> + 'static {
+        ContextInstallation::new(|ctx, options: &String| {
+            let globals = ctx.globals();
+            let mut order = globals
+                .get::<_, Option<String>>("initialization")?
+                .unwrap_or_default();
+            order.push_str(options);
+            order.push(';');
+            globals.set("initialization", order)
+        })
     }
 }
 
 fn assert_module(ctx: &Ctx<'_>, source: &str) {
-    let (module, evaluation) = Module::declare(ctx.clone(), "test", source)
+    let (module, evaluation) = JsModule::declare(ctx.clone(), "app/main.js", source)
         .unwrap()
         .eval()
         .unwrap();
@@ -71,7 +67,7 @@ fn assert_module(ctx: &Ctx<'_>, source: &str) {
 
 #[test]
 fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
-    let (loader, resolver, initializer) = ExtensionBuilder::new()
+    let extensions = ExtensionBuilder::new()
         .with_scope(
             ExtensionScope::new()
                 .with_optional_prefix("node:")
@@ -81,15 +77,15 @@ fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
         .build()
         .unwrap();
     let runtime = Runtime::new().unwrap();
-    runtime.set_loader(resolver, loader);
+    let mut owner = extensions.install(&runtime).unwrap();
     let first = Context::full(&runtime).unwrap();
     let second = Context::full(&runtime).unwrap();
 
     for (context, first_name, second_name) in
         [(&first, "node:fs", "fs"), (&second, "fs", "node:fs")]
     {
+        owner.init_context(context).unwrap();
         context.with(|ctx| {
-            initializer.init(&ctx).unwrap();
             assert_module(
                 &ctx,
                 &format!(
@@ -109,6 +105,7 @@ fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
             );
         });
     }
+    owner.shutdown().unwrap();
 }
 
 #[test]
@@ -126,9 +123,14 @@ fn scopes_limit_public_names_and_preserve_resolver_fallback() {
             .with_optional_prefix("")
             .with_extension_named(Native, "plain"),
     );
-    let (loader, mut resolver, initializer) = builder.build().unwrap();
+    let extensions = builder.build().unwrap().with_loader(
+        BuiltinResolver::default().with_module("node:external"),
+        BuiltinLoader::default().with_module("node:external", "export const value = 42;"),
+    );
     let runtime = Runtime::new().unwrap();
+    let mut owner = extensions.install(&runtime).unwrap();
     let context = Context::full(&runtime).unwrap();
+    owner.init_context(&context).unwrap();
     context.with(|ctx| {
         for (public, canonical) in [
             ("fs", "fs"),
@@ -142,9 +144,11 @@ fn scopes_limit_public_names_and_preserve_resolver_fallback() {
             ("../fs", "fs"),
             ("../node:fs", "fs"),
         ] {
-            assert_eq!(
-                resolver.resolve(&ctx, "app/main.js", public, None).unwrap(),
-                canonical
+            assert_module(
+                &ctx,
+                &format!(
+                    "import * as a from '{public}'; import * as b from '{canonical}'; export const ok = a === b;"
+                ),
             );
         }
         for unknown in [
@@ -155,31 +159,12 @@ fn scopes_limit_public_names_and_preserve_resolver_fallback() {
             "old:fs",
             "node:node:fs",
             "node:missing",
-            "node:external",
             "./node:fs",
         ] {
-            assert!(
-                matches!(
-                    resolver.resolve(&ctx, "app/main.js", unknown, None),
-                    Err(Error::Resolving { .. })
-                ),
-                "unexpected resolution for {unknown}"
-            );
+            let import: Promise = JsModule::import(&ctx, unknown).unwrap();
+            assert!(import.finish::<Object>().is_err(), "unexpected import for {unknown}");
+            ctx.catch();
         }
-    });
-
-    runtime.set_loader(
-        (
-            resolver,
-            BuiltinResolver::default().with_module("node:external"),
-        ),
-        (
-            loader,
-            BuiltinLoader::default().with_module("node:external", "export const value = 42;"),
-        ),
-    );
-    context.with(|ctx| {
-        initializer.init(&ctx).unwrap();
         assert_module(
             &ctx,
             r#"
@@ -188,6 +173,7 @@ fn scopes_limit_public_names_and_preserve_resolver_fallback() {
         "#,
         );
     });
+    owner.shutdown().unwrap();
 }
 
 #[test]
@@ -245,7 +231,7 @@ fn duplicate_public_names_are_rejected_regardless_of_registration_order() {
 
 #[test]
 fn scoped_globals_preserve_initialization_order_without_registering_names() {
-    let (_, mut resolver, initializer) = ExtensionBuilder::new()
+    let extensions = ExtensionBuilder::new()
         .with_extension(Global("before"))
         .with_scope(
             ExtensionScope::new()
@@ -259,22 +245,29 @@ fn scoped_globals_preserve_initialization_order_without_registering_names() {
         .build()
         .unwrap();
     let runtime = Runtime::new().unwrap();
+    let mut owner = extensions.install(&runtime).unwrap();
     let first = Context::full(&runtime).unwrap();
     let second = Context::full(&runtime).unwrap();
     for context in [&first, &second] {
+        owner.init_context(context).unwrap();
         context.with(|ctx| {
-            initializer.init(&ctx).unwrap();
             assert_eq!(
                 ctx.eval::<String, _>("initialization").unwrap(),
                 "before;scoped;named;same-name;after;"
             );
-            assert_eq!(
-                resolver.resolve(&ctx, "test", "node:fs", None).unwrap(),
-                "fs"
+            assert_module(
+                &ctx,
+                "import * as fs from 'node:fs'; export const ok = typeof fs.token === 'object';",
             );
             for absent in ["", "node:", "globals-only", "node:globals-only"] {
-                assert!(resolver.resolve(&ctx, "test", absent, None).is_err());
+                let import: Promise = JsModule::import(&ctx, absent).unwrap();
+                assert!(
+                    import.finish::<Object>().is_err(),
+                    "unexpected import for {absent}"
+                );
+                ctx.catch();
             }
         });
     }
+    owner.shutdown().unwrap();
 }

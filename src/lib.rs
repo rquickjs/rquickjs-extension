@@ -7,12 +7,18 @@
 //! [`ModuleDef`](rquickjs::module::ModuleDef)
 //! that would allow it to have options and/or set global values.
 
-pub use self::definition::{Extension, GlobalsOnly, ModuleImpl};
+pub use self::definition::{Extension, Module};
+#[cfg(feature = "futures")]
+pub use self::installation::AsyncInstalledExtensions;
+pub use self::installation::{
+    ContextInstallation, Installation, InstallationError, InstalledExtensions,
+};
 pub use self::loader::{
-    BuildError, ExtensionBuilder, ExtensionScope, GlobalInitializer, ModuleLoader, ModuleResolver,
+    BuildError, ExtensionBuilder, ExtensionScope, Extensions, ModuleLoader, ModuleResolver,
 };
 
 mod definition;
+mod installation;
 mod loader;
 mod macros;
 mod wrapper;
