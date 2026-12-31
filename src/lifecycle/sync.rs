@@ -1,5 +1,7 @@
-use super::*;
-use rquickjs::Context;
+use rquickjs::{Context, Runtime};
+
+use super::{finish, LifecycleError, Phase, RetainedContext};
+use crate::registration::SyncRegistration;
 
 /// Runtime-bound synchronous installation. Call [`Self::shutdown`] explicitly.
 /// Failed context setup is retained and cannot be retried. Shutdown failure

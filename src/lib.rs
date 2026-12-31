@@ -23,4 +23,5 @@ mod definition;
 mod lifecycle;
 mod loader;
 mod macros;
-mod wrapper;
+mod module;
+mod registration;

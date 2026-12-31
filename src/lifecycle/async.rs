@@ -1,6 +1,8 @@
-use super::*;
-use rquickjs::AsyncContext;
-use std::task::Poll;
+use rquickjs::{AsyncContext, AsyncRuntime, Result};
+use std::{future::Future, task::Poll};
+
+use super::{finish, LifecycleError, Phase, RetainedContext};
+use crate::registration::{AsyncRegistration, LifecycleFuture};
 
 impl<R, L> crate::loader::AsyncExtensions<R, L>
 where

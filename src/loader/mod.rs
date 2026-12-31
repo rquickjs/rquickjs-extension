@@ -5,24 +5,21 @@ use rquickjs::{
 };
 
 #[cfg(feature = "futures")]
-pub use self::builder::AsyncExtensionsBuilder;
-pub use self::builder::ExtensionsBuilder;
+pub use self::builder::{AsyncExtensionScope, AsyncExtensionsBuilder};
+pub use self::builder::{ExtensionScope, ExtensionsBuilder};
 pub use self::error::BuildError;
 pub use self::loader::ModuleLoader;
 pub use self::resolver::ModuleResolver;
+
 #[cfg(feature = "futures")]
-pub use self::scope::AsyncExtensionScope;
-pub use self::scope::ExtensionScope;
-#[cfg(feature = "futures")]
-use crate::lifecycle::AsyncRegistration;
-use crate::lifecycle::SyncRegistration;
+use crate::registration::AsyncRegistration;
+use crate::registration::SyncRegistration;
 
 mod builder;
 mod error;
 #[allow(clippy::module_inception)]
 mod loader;
 mod resolver;
-mod scope;
 
 pub(crate) type ModuleLoadFn = for<'js> fn(Ctx<'js>, Vec<u8>) -> Result<JsModule<'js>>;
 
