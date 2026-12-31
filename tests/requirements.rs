@@ -1,5 +1,5 @@
 use rquickjs_extension::{
-    globals_only, BuildError, Extension, ExtensionBuilder, ExtensionScope, Module,
+    globals_only, BuildError, Extension, ExtensionScope, Extensions, ExtensionsBuilder, Module,
 };
 
 struct Native<const REQUIRES: bool>;
@@ -58,7 +58,7 @@ impl<const SELF: bool> Extension for GlobalConsumer<SELF> {
 }
 
 fn assert_missing(
-    builder: ExtensionBuilder,
+    builder: ExtensionsBuilder,
     extension_id: &'static str,
     required_extension_id: &'static str,
 ) {
@@ -74,15 +74,15 @@ fn assert_missing(
 #[test]
 fn missing_late_and_self_requirements_are_rejected() {
     for builder in [
-        ExtensionBuilder::new().with_extension_named::<Native<true>>((), "renamed-consumer"),
-        ExtensionBuilder::new()
+        Extensions::builder().with_extension_named::<Native<true>>((), "renamed-consumer"),
+        Extensions::builder()
             .with_extension::<Native<true>>(())
             .with_scope(ExtensionScope::new().with_extension::<GlobalProvider>(())),
     ] {
         assert_missing(builder, "consumer-extension", "provider-extension");
     }
     assert_missing(
-        ExtensionBuilder::new()
+        Extensions::builder()
             .with_extension::<Native<false>>(())
             .with_extension_named::<GlobalConsumer<false>>((), "renamed-globals")
             .with_extension::<Native<true>>(()),
@@ -90,7 +90,7 @@ fn missing_late_and_self_requirements_are_rejected() {
         "consumer-extension",
     );
     assert_missing(
-        ExtensionBuilder::new().with_extension::<GlobalConsumer<true>>(()),
+        Extensions::builder().with_extension::<GlobalConsumer<true>>(()),
         "global-consumer",
         "global-consumer",
     );
@@ -99,8 +99,8 @@ fn missing_late_and_self_requirements_are_rejected() {
 #[test]
 fn matching_import_names_do_not_satisfy_extension_requirements() {
     for builder in [
-        ExtensionBuilder::new().with_extension_named::<Native<false>>((), "consumer-extension"),
-        ExtensionBuilder::new().with_scope(
+        Extensions::builder().with_extension_named::<Native<false>>((), "consumer-extension"),
+        Extensions::builder().with_scope(
             ExtensionScope::new()
                 .with_optional_prefix("consumer-")
                 .with_extension_named::<Native<false>>((), "extension"),

@@ -1,0 +1,207 @@
+use super::*;
+use rquickjs::AsyncContext;
+use std::task::Poll;
+
+impl<R, L> crate::loader::AsyncExtensions<R, L>
+where
+    R: rquickjs::loader::Resolver + 'static,
+    L: rquickjs::loader::Loader + 'static,
+{
+    pub async fn setup(
+        self,
+        runtime: &AsyncRuntime,
+    ) -> std::result::Result<AsyncExtensionsLifecycle, LifecycleError> {
+        let entries = self.registrations;
+        for index in 0..entries.len() {
+            let mut errors = Vec::new();
+            if let Err(source) =
+                drive_lifecycle(runtime, entries[index].state.setup(runtime), &mut errors).await
+            {
+                errors.insert(
+                    0,
+                    LifecycleError::Lifecycle {
+                        extension_id: entries[index].id,
+                        operation: "setup",
+                        source,
+                    },
+                );
+            }
+            if !errors.is_empty() {
+                for entry in entries[..=index].iter().rev() {
+                    if let Err(source) =
+                        drive_lifecycle(runtime, entry.state.shutdown(runtime), &mut errors).await
+                    {
+                        errors.push(LifecycleError::Lifecycle {
+                            extension_id: entry.id,
+                            operation: "shutdown",
+                            source,
+                        });
+                    }
+                }
+                finish(errors)?;
+            }
+        }
+        runtime
+            .set_loader(self.base.resolver, self.base.loader)
+            .await;
+        Ok(AsyncExtensionsLifecycle {
+            runtime: runtime.clone(),
+            entries,
+            contexts: Vec::new(),
+            phase: Phase::Open,
+        })
+    }
+}
+
+/// Async runtime-bound installation. Call [`Self::shutdown`] explicitly.
+/// Cleanup failure retains options and contexts for a later shutdown attempt.
+#[must_use = "installed extensions require explicit shutdown"]
+pub struct AsyncExtensionsLifecycle {
+    runtime: AsyncRuntime,
+    entries: Vec<AsyncRegistration>,
+    contexts: Vec<RetainedContext<AsyncContext>>,
+    phase: Phase,
+}
+
+impl AsyncExtensionsLifecycle {
+    pub async fn setup_context(
+        &mut self,
+        context: &AsyncContext,
+    ) -> std::result::Result<(), LifecycleError> {
+        self.phase.ensure_open()?;
+        if &self.runtime != context.runtime() {
+            return Err(LifecycleError::WrongRuntime);
+        }
+        context
+            .async_with(async |ctx| {
+                let id = ctx.as_raw().as_ptr() as usize;
+                if self.contexts.iter().any(|context| context.id == id) {
+                    return Err(LifecycleError::ContextAlreadyInitialized);
+                }
+                self.contexts.push(RetainedContext {
+                    id,
+                    context: context.clone(),
+                    attempted: 0,
+                });
+                let retained = self.contexts.last_mut().ok_or(LifecycleError::Closed)?;
+                for entry in &self.entries {
+                    retained.attempted += 1;
+                    entry.state.setup_context(&ctx).await.map_err(|source| {
+                        LifecycleError::Lifecycle {
+                            extension_id: entry.id,
+                            operation: "setup_context",
+                            source,
+                        }
+                    })?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(LifecycleError::Job)?
+    }
+
+    /// Clean up one tracked context without shutting down runtime resources.
+    ///
+    /// Success releases the retained context clone. Failure or cancellation retains
+    /// it for retry, without preventing setup of other contexts. Partially set-up
+    /// contexts are supported; reinitializing a successfully removed context is not.
+    pub async fn shutdown_context(
+        &mut self,
+        context: &AsyncContext,
+    ) -> std::result::Result<(), LifecycleError> {
+        if self.phase == Phase::Closed {
+            return Err(LifecycleError::Closed);
+        }
+        if &self.runtime != context.runtime() {
+            return Err(LifecycleError::WrongRuntime);
+        }
+        let id = context.with(|ctx| ctx.as_raw().as_ptr() as usize).await;
+        let index = self
+            .contexts
+            .iter()
+            .position(|retained| retained.id == id)
+            .ok_or(LifecycleError::ContextNotInitialized)?;
+        finish(self.cleanup_context(&self.contexts[index]).await)?;
+        self.contexts.remove(index);
+        Ok(())
+    }
+
+    async fn cleanup_context(
+        &self,
+        retained: &RetainedContext<AsyncContext>,
+    ) -> Vec<LifecycleError> {
+        let mut errors = Vec::new();
+        let result = retained
+            .context
+            .async_with(async |ctx| {
+                for entry in self.entries[..retained.attempted].iter().rev() {
+                    if let Err(source) = entry.state.shutdown_context(&ctx).await {
+                        errors.push(LifecycleError::Lifecycle {
+                            extension_id: entry.id,
+                            operation: "shutdown_context",
+                            source,
+                        });
+                    }
+                }
+            })
+            .await;
+        if let Err(error) = result {
+            errors.push(LifecycleError::Job(error));
+        }
+        errors
+    }
+
+    pub async fn shutdown(&mut self) -> std::result::Result<(), LifecycleError> {
+        if self.phase == Phase::Closed {
+            return Ok(());
+        }
+        self.phase = Phase::Closing;
+        let mut errors = Vec::new();
+        for retained in self.contexts.iter().rev() {
+            errors.extend(self.cleanup_context(retained).await);
+        }
+        for entry in self.entries.iter().rev() {
+            if let Err(source) = drive_lifecycle(
+                &self.runtime,
+                entry.state.shutdown(&self.runtime),
+                &mut errors,
+            )
+            .await
+            {
+                errors.push(LifecycleError::Lifecycle {
+                    extension_id: entry.id,
+                    operation: "shutdown",
+                    source,
+                });
+            }
+        }
+        finish(errors)?;
+        self.entries.clear();
+        self.contexts.clear();
+        self.phase = Phase::Closed;
+        Ok(())
+    }
+}
+
+/// Drive runtime work only while the lifecycle future needs it, never until idle.
+async fn drive_lifecycle(
+    runtime: &AsyncRuntime,
+    mut future: LifecycleFuture<'_>,
+    errors: &mut Vec<LifecycleError>,
+) -> Result<()> {
+    let mut drive = Box::pin(runtime.drive());
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = future.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+        match drive.as_mut().poll(cx) {
+            Poll::Ready(Err(error)) => {
+                errors.push(LifecycleError::Job(error));
+                cx.waker().wake_by_ref();
+            }
+            Poll::Ready(Ok(())) | Poll::Pending => {}
+        }
+        Poll::Pending
+    })
+    .await
+}

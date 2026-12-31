@@ -2,7 +2,7 @@ use rquickjs::{
     loader::{BuiltinLoader, BuiltinResolver},
     Context, Ctx, Module as JsModule, Object, Promise, Runtime,
 };
-use rquickjs_extension::{BuildError, Extension, ExtensionBuilder, ExtensionScope, Module};
+use rquickjs_extension::{BuildError, Extension, ExtensionScope, Extensions, Module};
 
 struct Native;
 
@@ -60,7 +60,7 @@ fn assert_module(ctx: &Ctx<'_>, source: &str) {
 
 #[test]
 fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
-    let extensions = ExtensionBuilder::new()
+    let extensions = Extensions::builder()
         .with_scope(
             ExtensionScope::new()
                 .with_optional_prefix("node:")
@@ -70,7 +70,7 @@ fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
         .build()
         .unwrap();
     let runtime = Runtime::new().unwrap();
-    let mut owner = extensions.install(&runtime).unwrap();
+    let mut owner = extensions.setup(&runtime).unwrap();
     let first = Context::full(&runtime).unwrap();
     let second = Context::full(&runtime).unwrap();
 
@@ -110,7 +110,7 @@ fn scopes_limit_public_names_and_preserve_resolver_fallback() {
     node.add_extension_named::<Native>((), "fs/promises");
     let mut web = ExtensionScope::new().with_optional_prefix("web:");
     web.add_extension::<Native>(());
-    let mut builder = ExtensionBuilder::new().with_extension_named::<Native>((), "sqlite");
+    let mut builder = Extensions::builder().with_extension_named::<Native>((), "sqlite");
     builder.add_scope(node).add_scope(web).add_scope(
         ExtensionScope::new()
             .with_optional_prefix("")
@@ -121,7 +121,7 @@ fn scopes_limit_public_names_and_preserve_resolver_fallback() {
         BuiltinLoader::default().with_module("node:external", "export const value = 42;"),
     );
     let runtime = Runtime::new().unwrap();
-    let mut owner = extensions.install(&runtime).unwrap();
+    let mut owner = extensions.setup(&runtime).unwrap();
     let context = Context::full(&runtime).unwrap();
     owner.setup_context(&context).unwrap();
     context.with(|ctx| {
@@ -184,7 +184,7 @@ fn duplicate_public_names_are_rejected_regardless_of_registration_order() {
             if reverse {
                 registrations.reverse();
             }
-            let mut builder = ExtensionBuilder::new();
+            let mut builder = Extensions::builder();
             for (prefix, name) in registrations {
                 if let Some(prefix) = prefix {
                     builder.add_scope(
@@ -205,7 +205,7 @@ fn duplicate_public_names_are_rejected_regardless_of_registration_order() {
         }
     }
     for (first, second, duplicate) in [("fs", "fs", "fs"), ("fs", "node:fs", "node:fs")] {
-        let result = ExtensionBuilder::new()
+        let result = Extensions::builder()
             .with_scope(
                 ExtensionScope::new()
                     .with_optional_prefix("node:")
@@ -224,7 +224,7 @@ fn duplicate_public_names_are_rejected_regardless_of_registration_order() {
 
 #[test]
 fn scoped_globals_preserve_initialization_order_without_registering_names() {
-    let extensions = ExtensionBuilder::new()
+    let extensions = Extensions::builder()
         .with_extension::<Global>("before".into())
         .with_scope(
             ExtensionScope::new()
@@ -238,7 +238,7 @@ fn scoped_globals_preserve_initialization_order_without_registering_names() {
         .build()
         .unwrap();
     let runtime = Runtime::new().unwrap();
-    let mut owner = extensions.install(&runtime).unwrap();
+    let mut owner = extensions.setup(&runtime).unwrap();
     let first = Context::full(&runtime).unwrap();
     let second = Context::full(&runtime).unwrap();
     for context in [&first, &second] {

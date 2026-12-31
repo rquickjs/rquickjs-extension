@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use rquickjs::{runtime::PromiseHook, Context, Ctx, Error, JsLifetime, Result, Runtime};
-use rquickjs_extension::{Extension, ExtensionBuilder, InstallationError};
+use rquickjs_extension::{Extension, Extensions, LifecycleError};
 
 #[derive(Clone, Default, JsLifetime)]
 struct Options {
@@ -168,7 +168,7 @@ fn take_events(options: &Options) -> Vec<String> {
 #[test]
 fn deferred_setup_multiple_contexts_and_reverse_teardown() {
     let options = Options::default();
-    let definitions = ExtensionBuilder::new()
+    let definitions = Extensions::builder()
         .with_extension::<Probe<0>>(options.clone())
         .with_extension::<Probe<1>>(options.clone())
         .build()
@@ -176,7 +176,7 @@ fn deferred_setup_multiple_contexts_and_reverse_teardown() {
     assert!(take_events(&options).is_empty());
 
     let runtime = Runtime::new().unwrap();
-    let mut owner = definitions.install(&runtime).unwrap();
+    let mut owner = definitions.setup(&runtime).unwrap();
     assert_eq!(take_events(&options), ["a:setup", "b:setup"]);
     for name in ["first", "second"] {
         let context = context(&runtime, name);
@@ -212,33 +212,102 @@ fn deferred_setup_multiple_contexts_and_reverse_teardown() {
 }
 
 #[test]
+fn targeted_shutdown_detaches_only_the_chosen_context_and_rejects_invalid_contexts() {
+    let options = Options::default();
+    let runtime = Runtime::new().unwrap();
+    let other = Runtime::new().unwrap();
+    let mut owner = Extensions::builder()
+        .with_extension::<Probe<0>>(options.clone())
+        .with_extension::<Probe<1>>(options.clone())
+        .build()
+        .unwrap()
+        .setup(&runtime)
+        .unwrap();
+    let first = context(&runtime, "first");
+    let second = context(&runtime, "second");
+    owner.setup_context(&first).unwrap();
+    owner.setup_context(&second).unwrap();
+    drop(second);
+    take_events(&options);
+
+    let unknown = context(&runtime, "unknown");
+    let foreign = context(&other, "foreign");
+    assert!(matches!(
+        owner.shutdown_context(&unknown),
+        Err(LifecycleError::ContextNotInitialized)
+    ));
+    assert!(matches!(
+        owner.shutdown_context(&foreign),
+        Err(LifecycleError::WrongRuntime)
+    ));
+    assert!(take_events(&options).is_empty());
+
+    owner.shutdown_context(&first).unwrap();
+    assert_eq!(
+        take_events(&options),
+        ["b:context_shutdown:first", "a:context_shutdown:first"]
+    );
+    assert!(matches!(
+        owner.shutdown_context(&first),
+        Err(LifecycleError::ContextNotInitialized)
+    ));
+    assert_eq!(options.drops.load(SeqCst), 0);
+    first.with(|ctx| assert_eq!(ctx.eval::<usize, _>("1 + 1").unwrap(), 2));
+    drop(first);
+    assert_eq!(options.drops.load(SeqCst), 1);
+
+    owner.setup_context(&unknown).unwrap();
+    drop(unknown);
+    assert_eq!(take_events(&options), ["a:init:unknown", "b:init:unknown"]);
+    assert_eq!(options.drops.load(SeqCst), 1);
+    owner.shutdown().unwrap();
+    assert_eq!(
+        take_events(&options),
+        [
+            "b:context_shutdown:unknown",
+            "a:context_shutdown:unknown",
+            "b:context_shutdown:second",
+            "a:context_shutdown:second",
+            "b:shutdown",
+            "a:shutdown",
+        ]
+    );
+    assert_eq!(options.drops.load(SeqCst), 3);
+    assert!(matches!(
+        owner.shutdown_context(&foreign),
+        Err(LifecycleError::Closed)
+    ));
+    assert!(take_events(&options).is_empty());
+}
+
+#[test]
 fn rejects_wrong_runtime_repeated_context_and_closed_owner() {
     let options = Options::default();
     let runtime = Runtime::new().unwrap();
     let other = Runtime::new().unwrap();
-    let mut owner = ExtensionBuilder::new()
+    let mut owner = Extensions::builder()
         .with_extension::<Probe<0>>(options.clone())
         .build()
         .unwrap()
-        .install(&runtime)
+        .setup(&runtime)
         .unwrap();
     let foreign = context(&other, "foreign");
     assert!(matches!(
         owner.setup_context(&foreign),
-        Err(InstallationError::WrongRuntime)
+        Err(LifecycleError::WrongRuntime)
     ));
     let local = context(&runtime, "local");
     owner.setup_context(&local).unwrap();
     assert!(matches!(
         owner.setup_context(&local),
-        Err(InstallationError::ContextAlreadyInitialized)
+        Err(LifecycleError::ContextAlreadyInitialized)
     ));
     assert_eq!(take_events(&options), ["a:setup", "a:init:local"]);
     owner.shutdown().unwrap();
     let fresh = context(&runtime, "fresh");
     assert!(matches!(
         owner.setup_context(&fresh),
-        Err(InstallationError::Closed)
+        Err(LifecycleError::Closed)
     ));
     owner.shutdown().unwrap();
     assert_eq!(
@@ -251,7 +320,7 @@ fn rejects_wrong_runtime_repeated_context_and_closed_owner() {
 fn setup_failure_rolls_back_only_attempted_extensions_in_reverse() {
     let options = Options::default();
     let runtime = Runtime::new().unwrap();
-    let result = ExtensionBuilder::new()
+    let result = Extensions::builder()
         .with_extension::<Probe<0>>(options.clone())
         .with_extension::<Probe<1>>(Options {
             setup_fails: true,
@@ -260,10 +329,10 @@ fn setup_failure_rolls_back_only_attempted_extensions_in_reverse() {
         .with_extension::<Probe<2>>(options.clone())
         .build()
         .unwrap()
-        .install(&runtime);
+        .setup(&runtime);
     assert!(matches!(
         result,
-        Err(InstallationError::Lifecycle {
+        Err(LifecycleError::Lifecycle {
             extension_id: "b",
             operation: "setup",
             ..
@@ -284,18 +353,18 @@ fn failed_context_is_retained_and_cleanup_errors_are_aggregated_and_retryable() 
         ..options.clone()
     };
     let runtime = Runtime::new().unwrap();
-    let mut owner = ExtensionBuilder::new()
+    let mut owner = Extensions::builder()
         .with_extension::<Probe<0>>(options.clone())
         .with_extension::<Probe<1>>(failing.clone())
         .with_extension::<Probe<2>>(options.clone())
         .build()
         .unwrap()
-        .install(&runtime)
+        .setup(&runtime)
         .unwrap();
     let failed = context(&runtime, "failed");
     assert!(matches!(
         owner.setup_context(&failed),
-        Err(InstallationError::Lifecycle {
+        Err(LifecycleError::Lifecycle {
             extension_id: "b",
             operation: "setup_context",
             ..
@@ -303,19 +372,18 @@ fn failed_context_is_retained_and_cleanup_errors_are_aggregated_and_retryable() 
     ));
     assert!(matches!(
         owner.setup_context(&failed),
-        Err(InstallationError::ContextAlreadyInitialized)
+        Err(LifecycleError::ContextAlreadyInitialized)
     ));
-    drop(failed);
     take_events(&options);
 
     let error = owner.shutdown().unwrap_err();
-    let InstallationError::Multiple(errors) = error else {
+    let LifecycleError::Multiple(errors) = error else {
         panic!("expected aggregated cleanup errors: {error:?}")
     };
     assert_eq!(errors.len(), 2);
     for (error, expected) in errors.iter().zip(["shutdown_context", "shutdown"]) {
         assert!(
-            matches!(error, InstallationError::Lifecycle { extension_id: "b", operation, .. } if *operation == expected)
+            matches!(error, LifecycleError::Lifecycle { extension_id: "b", operation, .. } if *operation == expected)
         );
     }
     let cleanup = [
@@ -327,10 +395,23 @@ fn failed_context_is_retained_and_cleanup_errors_are_aggregated_and_retryable() 
     ];
     assert_eq!(take_events(&options), cleanup);
     assert_eq!(options.drops.load(SeqCst), 0);
+    assert!(matches!(
+        owner.shutdown_context(&failed),
+        Err(LifecycleError::Lifecycle {
+            extension_id: "b",
+            operation: "shutdown_context",
+            ..
+        })
+    ));
+    assert_eq!(
+        take_events(&options),
+        ["b:context_shutdown:failed", "a:context_shutdown:failed"]
+    );
+    drop(failed);
     let fresh = context(&runtime, "fresh");
     assert!(matches!(
         owner.setup_context(&fresh),
-        Err(InstallationError::Closing)
+        Err(LifecycleError::Closing)
     ));
     failing.cleanup_fails.store(false, SeqCst);
     owner.shutdown().unwrap();
@@ -346,11 +427,11 @@ fn hookless_owner_preserves_host_hook() {
     let host_calls = Arc::new(AtomicUsize::new(0));
     runtime.set_promise_hook(Some(counting_hook(host_calls.clone())));
     let context = context(&runtime, "host");
-    let mut owner = ExtensionBuilder::new()
+    let mut owner = Extensions::builder()
         .with_extension::<Probe<0>>(Options::default())
         .build()
         .unwrap()
-        .install(&runtime)
+        .setup(&runtime)
         .unwrap();
     promise(&context);
     let before = host_calls.load(SeqCst);
@@ -360,34 +441,6 @@ fn hookless_owner_preserves_host_hook() {
     assert!(host_calls.load(SeqCst) > before);
 }
 
-#[cfg(feature = "futures")]
-#[tokio::test]
-async fn preflight_rejects_mismatched_registrations_before_any_setup() {
-    let options = Options::default();
-    let runtime = Runtime::new().unwrap();
-    let mut builder = ExtensionBuilder::new().with_extension::<Probe<0>>(options.clone());
-    builder.add_async_extension::<Probe<1>>(options.clone());
-    assert!(matches!(
-        builder.build().unwrap().install(&runtime),
-        Err(InstallationError::AsyncRequired { extension_id: "b" })
-    ));
-    assert!(take_events(&options).is_empty());
-
-    let runtime = rquickjs::AsyncRuntime::new().unwrap();
-    let result = ExtensionBuilder::new()
-        .with_async_extension::<Probe<0>>(options.clone())
-        .with_extension::<Probe<1>>(options.clone())
-        .build()
-        .unwrap()
-        .async_install(&runtime)
-        .await;
-    assert!(matches!(
-        result,
-        Err(InstallationError::SyncRequired { extension_id: "b" })
-    ));
-    assert!(take_events(&options).is_empty());
-}
-
 #[test]
 fn extension_manages_hook_until_its_successful_shutdown() {
     let options = Options {
@@ -395,11 +448,11 @@ fn extension_manages_hook_until_its_successful_shutdown() {
         ..Options::default()
     };
     let runtime = Runtime::new().unwrap();
-    let mut owner = ExtensionBuilder::new()
+    let mut owner = Extensions::builder()
         .with_extension::<Probe<0>>(options.clone())
         .build()
         .unwrap()
-        .install(&runtime)
+        .setup(&runtime)
         .unwrap();
     assert_eq!(take_events(&options), ["a:setup"]);
     let first = context(&runtime, "first");
@@ -536,26 +589,26 @@ mod asynchronous {
     async fn async_setup_failure_preserves_primary_error_and_reverse_rollback_errors() {
         let options = Options::default();
         let runtime = AsyncRuntime::new().unwrap();
-        let result = ExtensionBuilder::new()
-            .with_async_extension::<Probe<0>>(options.clone())
-            .with_async_extension::<Probe<1>>(Options {
+        let result = Extensions::async_builder()
+            .with_extension::<Probe<0>>(options.clone())
+            .with_extension::<Probe<1>>(Options {
                 setup_fails: true,
                 cleanup_fails: Arc::new(AtomicBool::new(true)),
                 ..options.clone()
             })
-            .with_async_extension::<Probe<2>>(options.clone())
+            .with_extension::<Probe<2>>(options.clone())
             .build()
             .unwrap()
-            .async_install(&runtime)
+            .setup(&runtime)
             .await;
-        let Err(InstallationError::Multiple(errors)) = result else {
+        let Err(LifecycleError::Multiple(errors)) = result else {
             panic!("expected primary setup and rollback errors");
         };
         assert_eq!(errors.len(), 2);
         for (error, expected) in errors.iter().zip(["setup", "shutdown"]) {
             assert!(matches!(
                 error,
-                InstallationError::Lifecycle {
+                LifecycleError::Lifecycle {
                     extension_id: "b",
                     operation,
                     source: Error::Unknown,
@@ -569,17 +622,119 @@ mod asynchronous {
     }
 
     #[tokio::test]
+    async fn async_targeted_shutdown_retries_partial_contexts_without_closing_owner() {
+        let options = Options {
+            cleanup_fails: Arc::new(AtomicBool::new(true)),
+            ..Options::default()
+        };
+        let runtime = AsyncRuntime::new().unwrap();
+        let mut owner = Extensions::async_builder()
+            .with_extension::<Probe<0>>(options.clone())
+            .with_extension::<Probe<1>>(Options {
+                init_fails: true,
+                ..options.clone()
+            })
+            .with_extension::<Probe<2>>(options.clone())
+            .build()
+            .unwrap()
+            .setup(&runtime)
+            .await
+            .unwrap();
+        let first = AsyncContext::full(&runtime).await.unwrap();
+        first
+            .with(|ctx| ctx.globals().set("name", "first").unwrap())
+            .await;
+        assert!(matches!(
+            owner.setup_context(&first).await,
+            Err(LifecycleError::Lifecycle {
+                extension_id: "b",
+                operation: "setup_context",
+                ..
+            })
+        ));
+        take_events(&options);
+
+        let error = owner.shutdown_context(&first).await.unwrap_err();
+        let LifecycleError::Multiple(errors) = error else {
+            panic!("expected aggregated context cleanup errors: {error:?}")
+        };
+        assert_eq!(errors.len(), 2);
+        for (error, expected) in errors.iter().zip(["b", "a"]) {
+            assert!(matches!(
+                error,
+                LifecycleError::Lifecycle {
+                    extension_id,
+                    operation: "shutdown_context",
+                    source: Error::Unknown,
+                } if *extension_id == expected
+            ));
+        }
+        assert_eq!(
+            take_events(&options),
+            ["b:context_shutdown:first", "a:context_shutdown:first"]
+        );
+        assert!(matches!(
+            owner.setup_context(&first).await,
+            Err(LifecycleError::ContextAlreadyInitialized)
+        ));
+
+        let second = AsyncContext::full(&runtime).await.unwrap();
+        second
+            .with(|ctx| ctx.globals().set("name", "second").unwrap())
+            .await;
+        assert!(matches!(
+            owner.setup_context(&second).await,
+            Err(LifecycleError::Lifecycle {
+                extension_id: "b",
+                operation: "setup_context",
+                ..
+            })
+        ));
+        drop(second);
+        assert_eq!(take_events(&options), ["a:init:second", "b:init:second"]);
+        assert_eq!(options.drops.load(SeqCst), 0);
+
+        options.cleanup_fails.store(false, SeqCst);
+        owner.shutdown_context(&first).await.unwrap();
+        assert_eq!(
+            take_events(&options),
+            ["b:context_shutdown:first", "a:context_shutdown:first"]
+        );
+        assert!(matches!(
+            owner.shutdown_context(&first).await,
+            Err(LifecycleError::ContextNotInitialized)
+        ));
+        drop(first);
+        assert_eq!(options.drops.load(SeqCst), 1);
+        owner.shutdown().await.unwrap();
+        assert_eq!(
+            take_events(&options),
+            [
+                "b:context_shutdown:second",
+                "a:context_shutdown:second",
+                "c:shutdown",
+                "b:shutdown",
+                "a:shutdown",
+            ]
+        );
+        assert_eq!(options.drops.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn async_lifecycle_awaits_context_callbacks_and_drives_spawned_work() {
         timeout(Duration::from_secs(5), async {
             let runtime = AsyncRuntime::new().unwrap();
             let events = WorkerOptions::default();
             let sync = Options::default();
-            let mut owner = ExtensionBuilder::new()
-                .with_async_extension::<Probe<0>>(sync.clone())
-                .with_async_extension::<Worker>(events.clone())
+            let mut owner = Extensions::async_builder()
+                .with_extension::<Probe<0>>(sync.clone())
+                .with_scope(
+                    rquickjs_extension::AsyncExtensionScope::new()
+                        .with_extension::<Worker>(events.clone()),
+                )
                 .build()
                 .unwrap()
-                .async_install(&runtime)
+                .setup(&runtime)
                 .await
                 .unwrap();
             assert_eq!(*events.events.lock().unwrap(), ["async_setup"]);
@@ -601,7 +756,7 @@ mod asynchronous {
             );
             assert!(matches!(
                 owner.setup_context(&context).await,
-                Err(InstallationError::ContextAlreadyInitialized)
+                Err(LifecycleError::ContextAlreadyInitialized)
             ));
             drop(context);
             assert_eq!(sync.drops.load(SeqCst), 0);

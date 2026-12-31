@@ -11,14 +11,16 @@
 pub use self::definition::AsyncExtension;
 pub use self::definition::{Extension, Module};
 #[cfg(feature = "futures")]
-pub use self::installation::AsyncInstalledExtensions;
-pub use self::installation::{InstallationError, InstalledExtensions};
+pub use self::lifecycle::AsyncExtensionsLifecycle;
+pub use self::lifecycle::{ExtensionsLifecycle, LifecycleError};
+#[cfg(feature = "futures")]
+pub use self::loader::{AsyncExtensionScope, AsyncExtensions, AsyncExtensionsBuilder};
 pub use self::loader::{
-    BuildError, ExtensionBuilder, ExtensionScope, Extensions, ModuleLoader, ModuleResolver,
+    BuildError, ExtensionScope, Extensions, ExtensionsBuilder, ModuleLoader, ModuleResolver,
 };
 
 mod definition;
-mod installation;
+mod lifecycle;
 mod loader;
 mod macros;
 mod wrapper;

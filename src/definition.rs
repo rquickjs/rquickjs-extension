@@ -15,7 +15,7 @@ use std::future::Future;
 /// initialized context after its setup callback succeeds.
 ///
 /// ```
-/// use rquickjs_extension::{Extension, ExtensionBuilder, Module};
+/// use rquickjs_extension::{Extension, Extensions, Module};
 ///
 /// struct Greeting;
 /// impl Extension for Greeting {
@@ -35,7 +35,7 @@ use std::future::Future;
 ///     }
 /// }
 ///
-/// let extensions = ExtensionBuilder::new()
+/// let extensions = Extensions::builder()
 ///     .with_extension::<Greeting>(())
 ///     .build()?;
 /// # Ok::<(), rquickjs_extension::BuildError>(())
@@ -80,8 +80,8 @@ pub trait Extension: Send + Sync + 'static {
 
 /// A static extension definition with asynchronous runtime and context callbacks.
 ///
-/// Register the extension type and its options with `with_async_extension` or
-/// `add_async_extension` and install into an [`AsyncRuntime`]. Registration itself
+/// Register the extension type and its options with `with_extension` on
+/// `Extensions::async_builder()` and install into an [`AsyncRuntime`]. Registration itself
 /// is synchronous and does not run lifecycle callbacks or construct an instance.
 /// Options have the same constraints as for [`Extension`]. Lifecycle futures
 /// need not be `Send`, so implementations can use nonparallel runtimes and

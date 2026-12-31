@@ -1,5 +1,5 @@
 use rquickjs::{CatchResultExt, Context, Runtime};
-use rquickjs_extension::{globals_only, Extension, ExtensionBuilder};
+use rquickjs_extension::{globals_only, Extension, Extensions};
 
 use self::common::{Printer, PrinterOptions};
 
@@ -31,13 +31,13 @@ globals_only!(PrinterExtension2, "printer-global", |globals| {
 #[test]
 fn test_global() {
     let rt = Runtime::new().unwrap();
-    let extensions = ExtensionBuilder::new()
+    let extensions = Extensions::builder()
         .with_extension::<PrinterExtension>(PrinterOptions {
             target: "world".into(),
         })
         .build()
         .unwrap();
-    let mut owner = extensions.install(&rt).unwrap();
+    let mut owner = extensions.setup(&rt).unwrap();
     let context = Context::full(&rt).unwrap();
     owner.setup_context(&context).unwrap();
 
@@ -51,14 +51,36 @@ fn test_global() {
     owner.shutdown().unwrap();
 }
 
+#[cfg(feature = "futures")]
+#[tokio::test]
+async fn test_global_macro_async() {
+    let runtime = rquickjs::AsyncRuntime::new().unwrap();
+    let mut owner = Extensions::async_builder()
+        .with_extension::<PrinterExtension2>(())
+        .build()
+        .unwrap()
+        .setup(&runtime)
+        .await
+        .unwrap();
+    let context = rquickjs::AsyncContext::full(&runtime).await.unwrap();
+    owner.setup_context(&context).await.unwrap();
+    context
+        .with(|ctx| {
+            let result: String = ctx.eval("global_printer.print()").catch(&ctx).unwrap();
+            assert_eq!(result, "hello emile");
+        })
+        .await;
+    owner.shutdown().await.unwrap();
+}
+
 #[test]
 fn test_global_macro() {
     let rt = Runtime::new().unwrap();
-    let extensions = ExtensionBuilder::new()
+    let extensions = Extensions::builder()
         .with_extension::<PrinterExtension2>(())
         .build()
         .unwrap();
-    let mut owner = extensions.install(&rt).unwrap();
+    let mut owner = extensions.setup(&rt).unwrap();
     let first = Context::full(&rt).unwrap();
     let second = Context::full(&rt).unwrap();
 
