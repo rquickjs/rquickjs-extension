@@ -3,32 +3,32 @@
 [![github](https://img.shields.io/badge/github-rquickjs/rquickjs-extension.svg?style=for-the-badge&logo=github)](https://github.com/rquickjs/rquickjs-extension)
 [![crates](https://img.shields.io/crates/v/rquickjs-extension.svg?style=for-the-badge&color=fc8d62&logo=rust)](https://crates.io/crates/rquickjs-extension)
 
-Configurable JavaScript modules and globals for [rquickjs](https://github.com/DelSkayn/rquickjs).
+Configurable JavaScript modules, globals, and runtime resources for [rquickjs](https://github.com/DelSkayn/rquickjs).
 
-## Creating an extension
+## Create and use an extension
 
-Implement `Extension` with `ModuleImpl` for an importable module and an optional `globals()` callback:
+Implement `Extension`, then register its type and options with `Extensions::builder()`.
 
 ```rust
-use rquickjs::{JsLifetime, Object, Result};
-use rquickjs_extension::{Extension, ModuleImpl};
+use rquickjs::{Context, Ctx, JsLifetime, Result, Runtime};
+use rquickjs_extension::{Extension, Extensions, Module};
 
 #[derive(Clone, JsLifetime)]
 struct UserOptions {
     user: String,
 }
 
-struct UserExtension(UserOptions);
+struct UserExtension;
 
-impl Extension<UserOptions> for UserExtension {
-    type Implementation = ModuleImpl<UserOptions>;
+impl Extension for UserExtension {
+    type Options = UserOptions;
 
     fn id() -> &'static str {
         "user"
     }
 
-    fn implementation() -> &'static Self::Implementation {
-        &ModuleImpl {
+    fn module() -> Option<&'static Module<Self::Options>> {
+        Some(&Module {
             name: "user",
             declare: |decl| {
                 decl.declare("user")?;
@@ -38,86 +38,100 @@ impl Extension<UserOptions> for UserExtension {
                 exports.export("user", options.user.clone())?;
                 Ok(())
             },
-        }
+        })
     }
 
-    fn options(self) -> UserOptions {
-        self.0
+    fn setup_context(ctx: &Ctx<'_>, options: &Self::Options) -> Result<()> {
+        ctx.globals().set("global_user", options.user.clone())
     }
+}
 
-    fn globals(globals: &Object<'_>, options: &UserOptions) -> Result<()> {
-        globals.set("global_user", options.user.clone())
-    }
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::new()?;
+    let mut lifecycle = Extensions::builder()
+        .with_extension::<UserExtension>(UserOptions { user: "alice".into() })
+        .build()?
+        .setup(&runtime)?;
+    let context = Context::full(&runtime)?;
+    lifecycle.setup_context(&context)?;
+    context.with(|ctx| {
+        assert_eq!(ctx.eval::<String, _>("global_user")?, "alice");
+        Ok::<_, rquickjs::Error>(())
+    })?;
+    lifecycle.shutdown()?;
+    Ok(())
 }
 ```
 
-This exposes `import { user } from "user"` and `globalThis.global_user`.
+The extension also exposes `import { user } from "user"`. Omit `module()` for a globals-only extension. The `JsLifetime` derive requires rquickjs's `macro` feature.
 
-## Using extensions
+## Async extensions
 
-Register the loader once per runtime and initialize each context before running JavaScript:
-
-```rust
-use rquickjs::{Context, Runtime};
-use rquickjs_extension::ExtensionBuilder;
-
-let (loader, resolver, initializer) = ExtensionBuilder::new()
-    .with_extension(UserExtension(UserOptions { user: "alice".into() }))
-    .build()?;
-let runtime = Runtime::new()?;
-runtime.set_loader(resolver, loader);
-let context = Context::full(&runtime)?;
-context.with(|ctx| initializer.init(&ctx))?;
-```
-
-The initializer is reusable across contexts. Each call clones options into context-local userdata; `Arc` fields remain shared. Async runtimes use the same registration and initialization pattern with `AsyncRuntime` and `AsyncContext`.
-
-### Options constraints
-
-**Options are keyed by their Rust type.** Use a distinct options type for each configured extension, across all scopes. Registering the same type more than once overwrites its options in that context. Different configurations of the same extension under separate module names are therefore not supported safely.
-
-Globals callbacks receive options directly; those options enter userdata only after the callback succeeds. Initialize all extensions before importing modules or running user code. Initialization follows registration order, is not guaranteed to be idempotent, and can leave a context partially initialized on failure.
-
-## Required extensions
-
-Every extension declares a stable `Extension::id()`, independent of its module import name. List required identities in its implementation:
+For `AsyncRuntime`, implement `AsyncExtension` and use `AsyncExtensions::builder()`. Its setup and shutdown methods support `async fn`; their futures need not be `Send`. The example below uses Tokio to run `main`.
 
 ```rust
-fn required_extensions() -> &'static [&'static str] {
-    &["buffer", "stream-web"]
+use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Result};
+use rquickjs_extension::{AsyncExtension, AsyncExtensions};
+
+struct ReadyExtension;
+
+impl AsyncExtension for ReadyExtension {
+    type Options = ();
+
+    fn id() -> &'static str {
+        "ready"
+    }
+
+    async fn setup_context(ctx: &Ctx<'_>, _: &Self::Options) -> Result<()> {
+        ctx.globals().set("ready", true)
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let runtime = AsyncRuntime::new()?;
+    let mut lifecycle = AsyncExtensions::builder()
+        .with_extension::<ReadyExtension>(())
+        .build()?
+        .setup(&runtime).await?;
+    let context = AsyncContext::full(&runtime).await?;
+    lifecycle.setup_context(&context).await?;
+    context.with(|ctx| {
+        assert!(ctx.eval::<bool, _>("ready")?);
+        Ok::<_, rquickjs::Error>(())
+    }).await?;
+    lifecycle.shutdown().await?;
+    Ok(())
 }
 ```
 
-## Scoped names
+Async support is enabled with the `futures` feature. Sync and async builders accept their respective extension traits; a type can implement both.
 
-Apply an optional prefix to a group without affecting other registrations:
+For a simple globals callback, `globals_only!` implements both traits when async support is enabled:
+
+```rust
+struct HelloExtension;
+rquickjs_extension::globals_only!(HelloExtension, "hello", |globals| {
+    globals.set("hello", "world")
+});
+```
+
+## Import names and requirements
+
+Group modules under an optional prefix with `ExtensionScope` or `AsyncExtensionScope`:
 
 ```rust
 use rquickjs_extension::ExtensionScope;
 
-let scope = ExtensionScope::new()
-    .with_optional_prefix("app:")
-    .with_extension(UserExtension(UserOptions { user: "alice".into() }));
-let (loader, resolver, initializer) = ExtensionBuilder::new()
-    .with_scope(scope)
+let extensions = Extensions::builder()
+    .with_scope(ExtensionScope::new()
+        .with_optional_prefix("app:")
+        .with_extension::<UserExtension>(UserOptions { user: "alice".into() }))
     .build()?;
 ```
 
-Both `user` and `app:user` resolve to the same module instance within a context. Use `node:` for a group of Node-compatible modules. `with_extension_named()` changes a module's canonical name before prefixing.
+Both `user` and `app:user` resolve to the same module instance within a context. Use `with_extension_named::<T>(options, name)` to override an import name. Scopes affect names, not globals or options.
 
-Scopes affect naming only, not globals or userdata. `build()` rejects duplicate canonical or prefixed names with `BuildError`. Nested scopes and required prefixes are not supported.
+`required_extensions()` lists extension IDs that must appear earlier in registration order. Requirements use `id()`, not import names. `build()` rejects missing earlier requirements and duplicate import names.
 
-## Globals only
-
-Use `GlobalsOnly` instead of `ModuleImpl`, or the `globals_only!` macro for an unconfigured extension:
-
-```rust
-use rquickjs::{Object, Result};
-use rquickjs_extension::{globals_only, Extension, GlobalsOnly};
-
-struct HelloExtension;
-globals_only!(HelloExtension, "hello", |globals| {
-    globals.set("hello", "world")?;
-    Ok(())
-});
-```
+If the host has other module loaders, compose them with `extensions.with_loader(resolver, loader)` before `setup()`, which replaces the runtime's loader.
