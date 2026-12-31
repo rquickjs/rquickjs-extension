@@ -1,142 +1,161 @@
-use std::collections::{HashMap, HashSet};
-
 use rquickjs::{
-    module::{Module, ModuleDef},
-    Ctx, JsLifetime, Object, Result,
+    loader::{Loader, Resolver},
+    module::Module as JsModule,
+    Ctx, Result,
 };
 
-pub use self::global::GlobalInitializer;
+#[cfg(feature = "futures")]
+pub use self::builder::{AsyncExtensionScope, AsyncExtensionsBuilder};
+pub use self::builder::{ExtensionScope, ExtensionsBuilder};
+pub use self::error::BuildError;
 pub use self::loader::ModuleLoader;
 pub use self::resolver::ModuleResolver;
-use crate::wrapper::{IntoModule, ModuleMeta};
 
-mod global;
+#[cfg(feature = "futures")]
+use crate::registration::AsyncRegistration;
+use crate::registration::SyncRegistration;
+
+mod builder;
+mod error;
 #[allow(clippy::module_inception)]
 mod loader;
 mod resolver;
 
-type GlobalLoadFn = Box<dyn for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> Result<()> + Send + Sync>;
-type ModuleLoadFn = for<'js> fn(Ctx<'js>, Vec<u8>) -> Result<Module<'js>>;
+pub(crate) type ModuleLoadFn = for<'js> fn(Ctx<'js>, Vec<u8>) -> Result<JsModule<'js>>;
 
-fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<Module<'_>> {
-    Module::declare_def::<D, _>(ctx, name)
+pub(crate) struct ExtensionsBase<R, L> {
+    pub(crate) resolver: R,
+    pub(crate) loader: L,
 }
 
-/// Builder to create a [`ModuleLoader`], [`ModuleResolver`] and [`GlobalInitializer`]
+impl<R, L> ExtensionsBase<R, L> {
+    fn with_loader<R2, L2>(self, resolver: R2, loader: L2) -> ExtensionsBase<(R, R2), (L, L2)>
+    where
+        R2: Resolver,
+        L2: Loader,
+    {
+        ExtensionsBase {
+            resolver: (self.resolver, resolver),
+            loader: (self.loader, loader),
+        }
+    }
+}
+
+/// Configured extensions for a [`Runtime`](rquickjs::Runtime).
 ///
-/// # Example
-/// ```rust
-/// use rquickjs_extension::{Extension, ModuleImpl};
+/// Create with [`Self::builder`], then call [`Self::setup`] to use them in a runtime.
 ///
-/// struct MyExtension;
-///
-/// impl Extension for MyExtension {
-///     type Implementation = ModuleImpl<()>;
-///
-///     fn implementation() -> &'static Self::Implementation {
-///         &ModuleImpl {
-///             declare: |decl| {
-///                 decl.declare("hello")?;
-///                 Ok(())
-///             },
-///             evaluate: |ctx, exports, options| {
-///                 exports.export("hello", "world".to_string())?;
-///                 Ok(())
-///             },
-///             name: "my-module",
-///         }
-///     }
-///
-///     fn options(self) -> () {}
-/// }
+/// For an async runtime, use `AsyncExtensions::builder()` instead.
 ///
 /// ```
-#[derive(Default)]
-pub struct ExtensionBuilder {
-    modules: HashMap<&'static str, ModuleLoadFn>,
-    globals: Vec<GlobalLoadFn>,
-    names: HashSet<&'static str>,
+/// use rquickjs::{Context, Runtime};
+/// use rquickjs_extension::{globals_only, Extensions};
+///
+/// struct Greeting;
+/// globals_only!(Greeting, "greeting", |globals| {
+///     globals.set("greeting", "hello")
+/// });
+///
+/// let runtime = Runtime::new()?;
+/// let mut lifecycle = Extensions::builder()
+///     .with_extension::<Greeting>(())
+///     .build()?
+///     .setup(&runtime)?;
+/// let context = Context::full(&runtime)?;
+/// lifecycle.setup_context(&context)?;
+/// context.with(|ctx| {
+///     assert_eq!(ctx.eval::<String, _>("greeting")?, "hello");
+///     Ok::<_, rquickjs::Error>(())
+/// })?;
+/// lifecycle.shutdown()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[must_use = "extension definitions must be installed into a runtime"]
+pub struct Extensions<R = ModuleResolver, L = ModuleLoader> {
+    pub(crate) base: ExtensionsBase<R, L>,
+    pub(crate) registrations: Vec<SyncRegistration>,
 }
 
-impl ExtensionBuilder {
-    pub fn new() -> Self {
-        Self::default()
+impl Extensions {
+    /// Create a builder for extensions implementing [`Extension`](crate::Extension).
+    pub fn builder() -> ExtensionsBuilder {
+        ExtensionsBuilder::default()
     }
+}
 
-    #[must_use]
-    pub fn with_extension<O, M, R>(mut self, extension: M) -> Self
+impl<R, L> Extensions<R, L> {
+    /// Add a fallback resolver and loader for imports not handled by these extensions.
+    pub fn with_loader<R2, L2>(self, resolver: R2, loader: L2) -> Extensions<(R, R2), (L, L2)>
     where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
-        R: ModuleDef + ModuleMeta,
-        M: IntoModule<O, R>,
+        R2: Resolver,
+        L2: Loader,
     {
-        self.process_extension(extension, None);
-        self
-    }
-
-    #[must_use]
-    pub fn with_extension_named<O, M, R>(mut self, extension: M, name: &'static str) -> Self
-    where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
-        R: ModuleDef + ModuleMeta,
-        M: IntoModule<O, R>,
-    {
-        self.process_extension(extension, Some(name));
-        self
-    }
-
-    pub fn add_extension<O, M, R>(&mut self, extension: M) -> &mut Self
-    where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
-        R: ModuleDef + ModuleMeta,
-        M: IntoModule<O, R>,
-    {
-        self.process_extension(extension, None)
-    }
-
-    pub fn add_extension_named<O, M, R>(&mut self, extension: M, name: &'static str) -> &mut Self
-    where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
-        R: ModuleDef + ModuleMeta,
-        M: IntoModule<O, R>,
-    {
-        self.process_extension(extension, Some(name))
-    }
-
-    fn process_extension<O, M, R>(&mut self, extension: M, name: Option<&'static str>) -> &mut Self
-    where
-        for<'js> O: JsLifetime<'js> + Send + Sync + 'static,
-        R: ModuleDef + ModuleMeta,
-        M: IntoModule<O, R>,
-    {
-        let o = extension.options();
-
-        // Create a new closure that explicitly captures 'js lifetime
-        let globals_fn = move |ctx: &Ctx<'_>, globals: &Object<'_>| {
-            let globals_fn = M::globals;
-            globals_fn(globals, &o)?;
-            let _ = ctx.store_userdata(o);
-            Ok(())
-        };
-
-        // Box the closure with explicit lifetime bounds
-        let boxed_globals: GlobalLoadFn = Box::new(globals_fn);
-
-        if R::is_module() {
-            let name = name.unwrap_or(R::name());
-            self.names.insert(name);
-            self.modules.insert(name, load_module_func::<R>);
+        Extensions {
+            base: self.base.with_loader(resolver, loader),
+            registrations: self.registrations,
         }
-
-        self.globals.push(boxed_globals);
-        self
     }
+}
 
-    pub fn build(self) -> (ModuleLoader, ModuleResolver, GlobalInitializer) {
-        (
-            ModuleLoader::new(self.modules),
-            ModuleResolver::new(self.names),
-            GlobalInitializer::new(self.globals),
-        )
+/// Configured extensions for an [`AsyncRuntime`](rquickjs::AsyncRuntime).
+///
+/// Create with [`AsyncExtensions::builder`], then call [`Self::setup`] to use them in a runtime.
+///
+/// For a sync runtime, use [`Extensions::builder`] instead.
+///
+/// ```
+/// use rquickjs::{AsyncContext, AsyncRuntime};
+/// use rquickjs_extension::{globals_only, AsyncExtensions};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+/// struct Greeting;
+/// globals_only!(Greeting, "greeting", |globals| {
+///     globals.set("greeting", "hello")
+/// });
+///
+/// let runtime = AsyncRuntime::new()?;
+/// let mut lifecycle = AsyncExtensions::builder()
+///     .with_extension::<Greeting>(())
+///     .build()?
+///     .setup(&runtime).await?;
+/// let context = AsyncContext::full(&runtime).await?;
+/// lifecycle.setup_context(&context).await?;
+/// context.with(|ctx| {
+///     assert_eq!(ctx.eval::<String, _>("greeting")?, "hello");
+///     Ok::<_, rquickjs::Error>(())
+/// }).await?;
+/// lifecycle.shutdown().await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })
+/// # }
+/// ```
+#[cfg(feature = "futures")]
+#[must_use = "extension definitions must be installed into a runtime"]
+pub struct AsyncExtensions<R = ModuleResolver, L = ModuleLoader> {
+    pub(crate) base: ExtensionsBase<R, L>,
+    pub(crate) registrations: Vec<AsyncRegistration>,
+}
+
+#[cfg(feature = "futures")]
+impl AsyncExtensions {
+    /// Create a builder for extensions implementing [`AsyncExtension`](crate::AsyncExtension).
+    pub fn builder() -> AsyncExtensionsBuilder {
+        AsyncExtensionsBuilder::default()
+    }
+}
+
+#[cfg(feature = "futures")]
+impl<R, L> AsyncExtensions<R, L> {
+    /// Add a fallback resolver and loader for imports not handled by these extensions.
+    pub fn with_loader<R2, L2>(self, resolver: R2, loader: L2) -> AsyncExtensions<(R, R2), (L, L2)>
+    where
+        R2: Resolver,
+        L2: Loader,
+    {
+        AsyncExtensions {
+            base: self.base.with_loader(resolver, loader),
+            registrations: self.registrations,
+        }
     }
 }

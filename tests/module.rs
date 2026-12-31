@@ -1,31 +1,26 @@
-use rquickjs::{
-    async_with, AsyncContext, AsyncRuntime, CatchResultExt, Function, Module, Object, Result,
-};
-use rquickjs_extension::{Extension, ExtensionBuilder, ModuleImpl};
+#[cfg(feature = "futures")]
+use rquickjs_extension::AsyncExtensions;
+
+#[cfg(feature = "futures")]
+use rquickjs::{AsyncContext, AsyncRuntime};
+use rquickjs::{Context, Module as JsModule, Runtime};
+use rquickjs_extension::{Extension, Extensions, LifecycleError, Module};
 
 use self::common::{Printer, PrinterOptions};
 
 mod common;
 
-struct PrinterExtension {
-    options: PrinterOptions,
-}
+struct PrinterExtension;
 
-impl PrinterExtension {
-    pub fn new<T: Into<String>>(target: T) -> Self {
-        Self {
-            options: PrinterOptions {
-                target: target.into(),
-            },
-        }
+impl Extension for PrinterExtension {
+    type Options = PrinterOptions;
+
+    fn id() -> &'static str {
+        "printer-extension"
     }
-}
 
-impl Extension<PrinterOptions> for PrinterExtension {
-    type Implementation = ModuleImpl<PrinterOptions>;
-
-    fn implementation() -> &'static Self::Implementation {
-        &ModuleImpl {
+    fn module() -> Option<&'static Module<PrinterOptions>> {
+        Some(&Module {
             declare: |decl| {
                 decl.declare("default")?;
                 Ok(())
@@ -35,94 +30,225 @@ impl Extension<PrinterOptions> for PrinterExtension {
                 Ok(())
             },
             name: "printer",
-        }
+        })
     }
 
-    fn options(self) -> PrinterOptions {
-        self.options
-    }
-
-    fn globals(globals: &Object<'_>, options: &PrinterOptions) -> Result<()> {
-        globals.set("global_printer", Printer::new(options.target.clone()))?;
+    fn setup_context(ctx: &rquickjs::Ctx<'_>, options: &PrinterOptions) -> rquickjs::Result<()> {
+        // Options are passed directly, not installed before setup.
+        assert!(ctx.userdata::<PrinterOptions>().is_none());
+        ctx.globals()
+            .set("global_printer", Printer::new(options.target.clone()))?;
         Ok(())
     }
 }
 
+#[cfg(feature = "futures")]
+impl rquickjs_extension::AsyncExtension for PrinterExtension {
+    type Options = PrinterOptions;
+
+    fn id() -> &'static str {
+        <Self as Extension>::id()
+    }
+
+    fn module() -> Option<&'static Module<PrinterOptions>> {
+        <Self as Extension>::module()
+    }
+
+    async fn setup_context(
+        ctx: &rquickjs::Ctx<'_>,
+        options: &PrinterOptions,
+    ) -> rquickjs::Result<()> {
+        <Self as Extension>::setup_context(ctx, options)
+    }
+}
+
+#[cfg(feature = "futures")]
 #[tokio::test]
 async fn test_extension() {
-    let rt = AsyncRuntime::new().unwrap();
+    for (name, target) in [("printer", "john"), ("custom_printer", "arnold")] {
+        let rt = AsyncRuntime::new().unwrap();
+        let options = PrinterOptions {
+            target: target.into(),
+        };
+        let builder = AsyncExtensions::builder();
+        let builder = if name == "printer" {
+            builder.with_extension::<PrinterExtension>(options)
+        } else {
+            builder.with_extension_named::<PrinterExtension>(options, name)
+        };
+        let extensions = builder.build().unwrap();
+        let mut owner = extensions.setup(&rt).await.unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        owner.setup_context(&ctx).await.unwrap();
 
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("john"))
-        .build();
+        ctx.async_with(async move |ctx| {
+            assert_eq!(ctx.userdata::<PrinterOptions>().unwrap().target, target);
+            assert!(ctx.runtime_userdata::<PrinterOptions>().is_none());
+            assert_eq!(
+                ctx.eval::<String, _>("global_printer.print()").unwrap(),
+                format!("hello {target}")
+            );
 
-    rt.set_loader(resolver, loader).await;
-
-    let ctx = AsyncContext::full(&rt).await.unwrap();
-
-    async_with!(ctx => |ctx| {
-        initalizer.init(&ctx).unwrap();
-
-        let (module, module_eval) = Module::declare(ctx.clone(), "test", r#"
-            import printer from "printer";
-            export function testFunc() {
-                return printer.print();
-            }
-        "#).unwrap().eval().unwrap();
-        module_eval.into_future::<()>().await.unwrap();
-        let result = module.get::<_, Function>("testFunc").unwrap().call::<_, String>(()).unwrap();
-        assert_eq!(result, "hello john");
-    })
-    .await;
+            let (module, evaluation) = JsModule::declare(
+                ctx.clone(),
+                "test",
+                format!("import printer from '{name}'; export const result = printer.print();"),
+            )
+            .unwrap()
+            .eval()
+            .unwrap();
+            evaluation.into_future::<()>().await.unwrap();
+            let result: String = module.get("result").unwrap();
+            assert_eq!(result, format!("hello {target}"));
+        })
+        .await
+        .unwrap();
+        owner.shutdown().await.unwrap();
+    }
 }
 
-#[tokio::test]
-async fn test_extension_named() {
-    let rt = AsyncRuntime::new().unwrap();
+#[test]
+fn test_installation_is_reusable_across_contexts() {
+    let rt = Runtime::new().unwrap();
+    let extensions = Extensions::builder()
+        .with_extension::<PrinterExtension>(PrinterOptions {
+            target: "john".into(),
+        })
+        .build()
+        .unwrap();
+    let mut owner = extensions.setup(&rt).unwrap();
 
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
-        .with_extension_named(PrinterExtension::new("arnold"), "custom_printer")
-        .build();
+    let first = Context::full(&rt).unwrap();
+    owner.setup_context(&first).unwrap();
+    first.with(|ctx| {
+        let mut options = ctx.remove_userdata::<PrinterOptions>().unwrap().unwrap();
+        options.target = "jane".to_string();
+        ctx.store_userdata(*options).unwrap();
+    });
 
-    rt.set_loader(resolver, loader).await;
+    let second = Context::full(&rt).unwrap();
+    owner.setup_context(&second).unwrap();
 
-    let ctx = AsyncContext::full(&rt).await.unwrap();
+    for (context, expected) in [(&first, "jane"), (&second, "john")] {
+        context.with(|ctx| {
+            assert_eq!(ctx.userdata::<PrinterOptions>().unwrap().target, expected);
+            assert!(ctx.runtime_userdata::<PrinterOptions>().is_none());
+            assert_eq!(
+                ctx.eval::<String, _>("global_printer.print()").unwrap(),
+                "hello john"
+            );
 
-    async_with!(ctx => |ctx| {
-        initalizer.init(&ctx).unwrap();
-
-        let (module, module_eval) = Module::declare(ctx.clone(), "test", r#"
-            import printer from "custom_printer";
-            export function testFunc() {
-                return printer.print();
-            }
-        "#).unwrap().eval().unwrap();
-        module_eval.into_future::<()>().await.unwrap();
-        let result = module.get::<_, Function>("testFunc").unwrap().call::<_, String>(()).unwrap();
-        assert_eq!(result, "hello arnold");
-    })
-    .await;
+            let (module, evaluation) = JsModule::declare(
+                ctx.clone(),
+                "test",
+                r#"
+                    import printer from "printer";
+                    export const result = printer.print();
+                "#,
+            )
+            .unwrap()
+            .eval()
+            .unwrap();
+            evaluation.finish::<()>().unwrap();
+            let result: String = module.get("result").unwrap();
+            assert_eq!(result, format!("hello {expected}"));
+        });
+    }
+    owner.shutdown().unwrap();
 }
 
-#[tokio::test]
-async fn test_extension_global() {
-    let rt = AsyncRuntime::new().unwrap();
+#[test]
+fn test_import_before_initialization_returns_a_javascript_error() {
+    use rquickjs::Promise;
 
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("david"))
-        .build();
+    let rt = Runtime::new().unwrap();
+    let extensions = Extensions::builder()
+        .with_extension::<PrinterExtension>(PrinterOptions {
+            target: "john".into(),
+        })
+        .build()
+        .unwrap();
+    let mut owner = extensions.setup(&rt).unwrap();
+    let context = Context::full(&rt).unwrap();
 
-    rt.set_loader(resolver, loader).await;
+    context.with(|ctx| {
+        let import: Promise = ctx
+            .eval(
+                r#"
+            import("printer").then(
+                () => "unexpected success",
+                error => error.toString()
+            )
+        "#,
+            )
+            .unwrap();
+        let message: String = import.finish().unwrap();
+        assert!(message.starts_with("ReferenceError:"), "{message}");
+        assert!(message.contains("printer"), "{message}");
+        assert!(
+            message.contains("call setup_context() on the installed extensions"),
+            "{message}"
+        );
+    });
+    owner.shutdown().unwrap();
+}
 
-    let ctx = AsyncContext::full(&rt).await.unwrap();
+#[test]
+fn test_installation_is_reusable_after_callback_failure() {
+    use rquickjs::Error;
 
-    async_with!(ctx => |ctx| {
-        initalizer.init(&ctx).unwrap();
+    struct FalliblePrinter;
 
-        let result = ctx.eval::<String,_>(r#"
-            global_printer.print()
-        "#).catch(&ctx).unwrap();
-        assert_eq!(result, "hello david");
-    })
-    .await;
+    impl Extension for FalliblePrinter {
+        type Options = PrinterOptions;
+
+        fn id() -> &'static str {
+            <PrinterExtension as Extension>::id()
+        }
+
+        fn setup_context(
+            ctx: &rquickjs::Ctx<'_>,
+            options: &PrinterOptions,
+        ) -> rquickjs::Result<()> {
+            <PrinterExtension as Extension>::setup_context(ctx, options)?;
+            let guard = ctx.userdata::<i32>();
+            ctx.store_userdata(options.clone())?;
+            drop(guard);
+            Ok(())
+        }
+    }
+
+    let rt = Runtime::new().unwrap();
+    let extensions = Extensions::builder()
+        .with_extension::<FalliblePrinter>(PrinterOptions {
+            target: "john".into(),
+        })
+        .build()
+        .unwrap();
+    let mut owner = extensions.setup(&rt).unwrap();
+    let first = Context::full(&rt).unwrap();
+    first.with(|ctx| ctx.store_userdata(1_i32).unwrap());
+    assert!(matches!(
+        owner.setup_context(&first),
+        Err(LifecycleError::Lifecycle {
+            extension_id: "printer-extension",
+            operation: "setup_context",
+            source: Error::UserData(_),
+        })
+    ));
+    first.with(|ctx| {
+        assert!(ctx.userdata::<PrinterOptions>().is_none());
+        assert!(ctx.globals().contains_key("global_printer").unwrap());
+    });
+
+    let second = Context::full(&rt).unwrap();
+    owner.setup_context(&second).unwrap();
+    second.with(|ctx| {
+        assert_eq!(ctx.userdata::<PrinterOptions>().unwrap().target, "john");
+        assert_eq!(
+            ctx.eval::<String, _>("global_printer.print()").unwrap(),
+            "hello john"
+        );
+    });
+    owner.shutdown().unwrap();
 }

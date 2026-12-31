@@ -1,89 +1,98 @@
-use rquickjs::{async_with, AsyncContext, AsyncRuntime, CatchResultExt, Object, Result};
-use rquickjs_extension::{globals_only, Extension, ExtensionBuilder, GlobalsOnly};
+#[cfg(feature = "futures")]
+use rquickjs_extension::AsyncExtensions;
+
+use rquickjs::{CatchResultExt, Context, Runtime};
+use rquickjs_extension::{globals_only, Extension, Extensions};
 
 use self::common::{Printer, PrinterOptions};
 
 mod common;
 
-struct PrinterExtension {
-    options: PrinterOptions,
-}
+struct PrinterExtension;
 
-impl PrinterExtension {
-    pub fn new<T: Into<String>>(target: T) -> Self {
-        Self {
-            options: PrinterOptions {
-                target: target.into(),
-            },
-        }
-    }
-}
+impl Extension for PrinterExtension {
+    type Options = PrinterOptions;
 
-impl Extension<PrinterOptions> for PrinterExtension {
-    type Implementation = GlobalsOnly;
-
-    fn implementation() -> &'static Self::Implementation {
-        &GlobalsOnly
+    fn id() -> &'static str {
+        "printer-extension"
     }
 
-    fn options(self) -> PrinterOptions {
-        self.options
-    }
-
-    fn globals(globals: &Object<'_>, options: &PrinterOptions) -> Result<()> {
+    fn setup_context(ctx: &rquickjs::Ctx<'_>, options: &PrinterOptions) -> rquickjs::Result<()> {
+        let globals = ctx.globals();
+        assert!(ctx.userdata::<PrinterOptions>().is_none());
         globals.set("global_printer", Printer::new(options.target.clone()))?;
         Ok(())
     }
 }
 
 struct PrinterExtension2;
-globals_only!(PrinterExtension2, |globals| {
+globals_only!(PrinterExtension2, "printer-global", |globals| {
     globals.set("global_printer", Printer::new("emile".to_string()))?;
     Ok(())
 });
 
-#[tokio::test]
-async fn test_global() {
-    let rt = AsyncRuntime::new().unwrap();
+#[test]
+fn test_global() {
+    let rt = Runtime::new().unwrap();
+    let extensions = Extensions::builder()
+        .with_extension::<PrinterExtension>(PrinterOptions {
+            target: "world".into(),
+        })
+        .build()
+        .unwrap();
+    let mut owner = extensions.setup(&rt).unwrap();
+    let context = Context::full(&rt).unwrap();
+    owner.setup_context(&context).unwrap();
 
-    let (loader, resolver, initalizer) = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("world"))
-        .build();
-
-    rt.set_loader(resolver, loader).await;
-
-    let ctx = AsyncContext::full(&rt).await.unwrap();
-
-    async_with!(ctx => |ctx| {
-        initalizer.init(&ctx).unwrap();
-
-        let result = ctx.eval::<String,_>(r#"
-            global_printer.print()
-        "#).catch(&ctx).unwrap();
+    context.with(|ctx| {
+        let result = ctx
+            .eval::<String, _>("global_printer.print()")
+            .catch(&ctx)
+            .unwrap();
         assert_eq!(result, "hello world");
-    })
-    .await;
+    });
+    owner.shutdown().unwrap();
 }
 
-// Enable once https://github.com/DelSkayn/rquickjs/pull/395 is merged
-// #[tokio::test]
-// async fn test_global_macro() {
-//     let rt = AsyncRuntime::new().unwrap();
+#[cfg(feature = "futures")]
+#[tokio::test]
+async fn test_global_macro_async() {
+    let runtime = rquickjs::AsyncRuntime::new().unwrap();
+    let mut owner = AsyncExtensions::builder()
+        .with_extension::<PrinterExtension2>(())
+        .build()
+        .unwrap()
+        .setup(&runtime)
+        .await
+        .unwrap();
+    let context = rquickjs::AsyncContext::full(&runtime).await.unwrap();
+    owner.setup_context(&context).await.unwrap();
+    context
+        .with(|ctx| {
+            let result: String = ctx.eval("global_printer.print()").catch(&ctx).unwrap();
+            assert_eq!(result, "hello emile");
+        })
+        .await;
+    owner.shutdown().await.unwrap();
+}
 
-//     let (loader, resolver, initalizer) =
-//         ModuleLoader::builder().with_module(PrinterModule2).build();
+#[test]
+fn test_global_macro() {
+    let rt = Runtime::new().unwrap();
+    let extensions = Extensions::builder()
+        .with_extension::<PrinterExtension2>(())
+        .build()
+        .unwrap();
+    let mut owner = extensions.setup(&rt).unwrap();
+    let first = Context::full(&rt).unwrap();
+    let second = Context::full(&rt).unwrap();
 
-//     rt.set_loader(resolver, loader).await;
-
-//     let ctx = AsyncContext::full(&rt).await.unwrap();
-
-//     async_with!(ctx => |ctx| {
-//         initalizer.init(&ctx).unwrap();
-
-//         let result = ctx.eval::<String,_>(r#"
-//             global_printer.print()
-//         "#).catch(&ctx).unwrap();
-//         assert_eq!(result, "hello emile");
-//     })
-//     .await;
-// }
+    for context in [&first, &second] {
+        owner.setup_context(context).unwrap();
+        context.with(|ctx| {
+            let result: String = ctx.eval("global_printer.print()").catch(&ctx).unwrap();
+            assert_eq!(result, "hello emile");
+        });
+    }
+    owner.shutdown().unwrap();
+}

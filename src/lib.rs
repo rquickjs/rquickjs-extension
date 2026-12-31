@@ -1,16 +1,23 @@
-//! An extension system for rquickjs
+//! Configurable JavaScript modules, globals, and runtime resources for [`rquickjs`].
 //!
-//! This is a complement to [rquickjs](https://github.com/DelSkayn/rquickjs)
-//! to allow the ecosystem to create more unified Rust extensions.
-//!
-//! The goal was to create a more generic version of
-//! [`ModuleDef`](rquickjs::module::ModuleDef)
-//! that would allow it to have options and/or set global values.
+//! Register extensions with [`Extensions::builder`], then call [`Extensions::setup`]
+//! for a runtime. Use `AsyncExtensions::builder()` for an async runtime.
 
-pub use self::definition::{Extension, GlobalsOnly, ModuleImpl};
-pub use self::loader::{ExtensionBuilder, GlobalInitializer, ModuleLoader, ModuleResolver};
+#[cfg(feature = "futures")]
+pub use self::definition::AsyncExtension;
+pub use self::definition::{Extension, Module};
+#[cfg(feature = "futures")]
+pub use self::lifecycle::AsyncExtensionsLifecycle;
+pub use self::lifecycle::{ExtensionsLifecycle, LifecycleError};
+#[cfg(feature = "futures")]
+pub use self::loader::{AsyncExtensionScope, AsyncExtensions, AsyncExtensionsBuilder};
+pub use self::loader::{
+    BuildError, ExtensionScope, Extensions, ExtensionsBuilder, ModuleLoader, ModuleResolver,
+};
 
 mod definition;
+mod lifecycle;
 mod loader;
 mod macros;
-mod wrapper;
+mod module;
+mod registration;
