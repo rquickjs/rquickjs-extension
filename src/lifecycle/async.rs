@@ -64,6 +64,8 @@ where
 #[must_use = "installed extensions require explicit shutdown"]
 pub struct AsyncExtensionsLifecycle {
     runtime: AsyncRuntime,
+    // Keep registration order and length fixed while context in use.
+    // RetainedContext tracks the index of entries registered.
     entries: Vec<AsyncRegistration>,
     contexts: Vec<RetainedContext<AsyncContext>>,
     phase: Phase,
@@ -83,18 +85,20 @@ impl AsyncExtensionsLifecycle {
         }
         context
             .async_with(async |ctx| {
-                let id = ctx.as_raw().as_ptr() as usize;
-                if self.contexts.iter().any(|context| context.id == id) {
+                if self
+                    .contexts
+                    .iter()
+                    .any(|retained| &retained.context == context)
+                {
                     return Err(LifecycleError::ContextAlreadyInitialized);
                 }
                 self.contexts.push(RetainedContext {
-                    id,
                     context: context.clone(),
-                    attempted: 0,
+                    setup_end: 0,
                 });
                 let retained = self.contexts.last_mut().ok_or(LifecycleError::Closed)?;
-                for entry in &self.entries {
-                    retained.attempted += 1;
+                for (index, entry) in self.entries.iter().enumerate() {
+                    retained.setup_end = index + 1;
                     entry.state.setup_context(&ctx).await.map_err(|source| {
                         LifecycleError::Lifecycle {
                             extension_id: entry.id,
@@ -123,11 +127,11 @@ impl AsyncExtensionsLifecycle {
         if &self.runtime != context.runtime() {
             return Err(LifecycleError::WrongRuntime);
         }
-        let id = context.with(|ctx| ctx.as_raw().as_ptr() as usize).await;
+
         let index = self
             .contexts
             .iter()
-            .position(|retained| retained.id == id)
+            .position(|retained| &retained.context == context)
             .ok_or(LifecycleError::ContextNotInitialized)?;
         finish(self.cleanup_context(&self.contexts[index]).await)?;
         self.contexts.remove(index);
@@ -142,7 +146,7 @@ impl AsyncExtensionsLifecycle {
         let result = retained
             .context
             .async_with(async |ctx| {
-                for entry in self.entries[..retained.attempted].iter().rev() {
+                for entry in self.entries[..retained.setup_end].iter().rev() {
                     if let Err(source) = entry.state.shutdown_context(&ctx).await {
                         errors.push(LifecycleError::Lifecycle {
                             extension_id: entry.id,

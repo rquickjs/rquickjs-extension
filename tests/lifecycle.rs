@@ -245,7 +245,7 @@ fn targeted_shutdown_detaches_only_the_chosen_context_and_rejects_invalid_contex
     ));
     assert!(take_events(&options).is_empty());
 
-    owner.shutdown_context(&first).unwrap();
+    owner.shutdown_context(&first.clone()).unwrap();
     assert_eq!(
         take_events(&options),
         ["b:context_shutdown:first", "a:context_shutdown:first"]
@@ -302,7 +302,7 @@ fn rejects_wrong_runtime_repeated_context_and_closed_owner() {
     let local = context(&runtime, "local");
     owner.setup_context(&local).unwrap();
     assert!(matches!(
-        owner.setup_context(&local),
+        owner.setup_context(&local.clone()),
         Err(LifecycleError::ContextAlreadyInitialized)
     ));
     assert_eq!(take_events(&options), ["a:setup", "a:init:local"]);
@@ -698,7 +698,7 @@ mod asynchronous {
         assert_eq!(options.drops.load(SeqCst), 0);
 
         options.cleanup_fails.store(false, SeqCst);
-        owner.shutdown_context(&first).await.unwrap();
+        owner.shutdown_context(&first.clone()).await.unwrap();
         assert_eq!(
             take_events(&options),
             ["b:context_shutdown:first", "a:context_shutdown:first"]

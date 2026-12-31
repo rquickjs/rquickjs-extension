@@ -9,6 +9,8 @@ use crate::registration::SyncRegistration;
 #[must_use = "installed extensions require explicit shutdown"]
 pub struct ExtensionsLifecycle {
     runtime: Runtime,
+    // Keep registration order and length fixed while context in use.
+    // RetainedContext tracks the index of entries registered.
     entries: Vec<SyncRegistration>,
     contexts: Vec<RetainedContext<Context>>,
     phase: Phase,
@@ -65,19 +67,21 @@ impl ExtensionsLifecycle {
         if &self.runtime != context.runtime() {
             return Err(LifecycleError::WrongRuntime);
         }
-        let id = context.as_raw().as_ptr() as usize;
-        if self.contexts.iter().any(|context| context.id == id) {
+        if self
+            .contexts
+            .iter()
+            .any(|retained| &retained.context == context)
+        {
             return Err(LifecycleError::ContextAlreadyInitialized);
         }
         self.contexts.push(RetainedContext {
-            id,
             context: context.clone(),
-            attempted: 0,
+            setup_end: 0,
         });
         let retained = self.contexts.last_mut().ok_or(LifecycleError::Closed)?;
         context.with(|ctx| {
-            for entry in &self.entries {
-                retained.attempted += 1;
+            for (index, entry) in self.entries.iter().enumerate() {
+                retained.setup_end = index + 1;
                 entry
                     .state
                     .setup_context(&ctx)
@@ -105,11 +109,10 @@ impl ExtensionsLifecycle {
         if &self.runtime != context.runtime() {
             return Err(LifecycleError::WrongRuntime);
         }
-        let id = context.as_raw().as_ptr() as usize;
         let index = self
             .contexts
             .iter()
-            .position(|retained| retained.id == id)
+            .position(|retained| &retained.context == context)
             .ok_or(LifecycleError::ContextNotInitialized)?;
         finish(self.cleanup_context(&self.contexts[index]))?;
         self.contexts.remove(index);
@@ -119,7 +122,7 @@ impl ExtensionsLifecycle {
     fn cleanup_context(&self, retained: &RetainedContext<Context>) -> Vec<LifecycleError> {
         let mut errors = Vec::new();
         retained.context.with(|ctx| {
-            for entry in self.entries[..retained.attempted].iter().rev() {
+            for entry in self.entries[..retained.setup_end].iter().rev() {
                 if let Err(source) = entry.state.shutdown_context(&ctx) {
                     errors.push(LifecycleError::Lifecycle {
                         extension_id: entry.id,

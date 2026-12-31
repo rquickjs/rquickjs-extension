@@ -34,7 +34,8 @@ impl Phase {
 }
 
 struct RetainedContext<C> {
-    id: usize,
     context: C,
-    attempted: usize,
+    // Exclusive end index of the entries that require context cleanup. Includes
+    // the current entry if setup fails or is cancelled.
+    setup_end: usize,
 }
