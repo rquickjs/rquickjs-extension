@@ -3,9 +3,9 @@ use rquickjs::{Context, Runtime};
 use super::{finish, LifecycleError, Phase, RetainedContext};
 use crate::registration::SyncRegistration;
 
-/// Runtime-bound synchronous installation. Call [`Self::shutdown`] explicitly.
-/// Failed context setup is retained and cannot be retried. Shutdown failure
-/// retains options and contexts so another shutdown can retry cleanup.
+/// Manages extension resources and initialized contexts for a [`Runtime`].
+///
+/// Call [`Self::shutdown`] explicitly; dropping this value does not run cleanup.
 #[must_use = "installed extensions require explicit shutdown"]
 pub struct ExtensionsLifecycle {
     runtime: Runtime,
@@ -19,6 +19,9 @@ where
     R: rquickjs::loader::Resolver + 'static,
     L: rquickjs::loader::Loader + 'static,
 {
+    /// Set up the extensions and configure the runtime's module loader.
+    ///
+    /// On failure, clean up attempted extensions in reverse registration order.
     pub fn setup(
         self,
         runtime: &Runtime,
@@ -54,6 +57,9 @@ where
 }
 
 impl ExtensionsLifecycle {
+    /// Initialize the extensions in a context from this runtime before running JavaScript.
+    ///
+    /// A tracked context cannot be initialized again, even if its setup failed.
     pub fn setup_context(&mut self, context: &Context) -> std::result::Result<(), LifecycleError> {
         self.phase.ensure_open()?;
         if &self.runtime != context.runtime() {
@@ -85,11 +91,10 @@ impl ExtensionsLifecycle {
         })
     }
 
-    /// Clean up one tracked context without shutting down runtime resources.
+    /// Clean up one tracked context, leaving runtime resources and other contexts active.
     ///
-    /// Success releases the retained context clone. Failure retains it for retry,
-    /// without preventing setup of other contexts. This also accepts contexts
-    /// whose setup failed. Reinitializing a successfully removed context is unsupported.
+    /// Accepts contexts whose setup failed. On error, retry with this method or
+    /// [`Self::shutdown`]. Reinitializing a successfully removed context is unsupported.
     pub fn shutdown_context(
         &mut self,
         context: &Context,
@@ -127,6 +132,10 @@ impl ExtensionsLifecycle {
         errors
     }
 
+    /// Clean up tracked contexts, then runtime resources, in reverse setup order.
+    ///
+    /// Cleanup continues after errors; call again to retry. Once shutdown starts,
+    /// no new contexts can be initialized. Successful shutdown is idempotent.
     pub fn shutdown(&mut self) -> std::result::Result<(), LifecycleError> {
         if self.phase == Phase::Closed {
             return Ok(());

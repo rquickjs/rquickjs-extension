@@ -8,11 +8,10 @@ use rquickjs::AsyncRuntime;
 #[cfg(feature = "futures")]
 use std::future::Future;
 
-/// A static extension definition with synchronous runtime and context callbacks.
+/// Defines a JavaScript module, context globals, or runtime resources.
 ///
-/// Register the extension type with its options; no extension instance is created.
-/// Options are retained for runtime lifecycle callbacks and cloned into each
-/// initialized context after its setup callback succeeds.
+/// Register the extension and its options with
+/// [`ExtensionsBuilder::with_extension`](crate::ExtensionsBuilder::with_extension).
 ///
 /// ```
 /// use rquickjs_extension::{Extension, Extensions, Module};
@@ -41,70 +40,110 @@ use std::future::Future;
 /// # Ok::<(), rquickjs_extension::BuildError>(())
 /// ```
 pub trait Extension: Send + Sync + 'static {
-    /// Configuration retained for runtime callbacks and cloned into context userdata.
+    /// Configuration passed to runtime callbacks and cloned into each context.
+    ///
+    /// Options are stored by Rust type. Use a distinct type for each configured extension.
     type Options: for<'js> JsLifetime<'js> + Clone + Send + Sync + 'static;
 
-    /// Stable prerequisite identity, independent of module import names.
+    /// Identifies this extension in dependency requirements, independently of import names.
     fn id() -> &'static str;
 
-    /// Extension IDs that must be registered earlier, across all scopes.
+    /// Extension IDs that must appear earlier in registration order, across all scopes.
     fn required_extensions() -> &'static [&'static str] {
         &[]
     }
 
-    /// Optional static module metadata. Returning `None` registers no import name.
+    /// The importable JavaScript module, or `None` for an extension without a module.
     fn module() -> Option<&'static Module<Self::Options>> {
         None
     }
 
-    /// Acquire runtime resources after registration checks have succeeded.
+    /// Set up runtime-wide resources.
     fn setup(_runtime: &Runtime, _options: &Self::Options) -> Result<()> {
         Ok(())
     }
 
-    /// Initialize context globals or userdata before publishing its options.
+    /// Set up globals and other context-local state.
+    ///
+    /// The provided options enter context userdata only after this method succeeds.
     fn setup_context(_ctx: &Ctx<'_>, _options: &Self::Options) -> Result<()> {
         Ok(())
     }
 
-    /// Release context resources, tolerating partially completed setup and retries.
+    /// Release context-local resources.
+    ///
+    /// Must support cleanup after failed setup and repeated cleanup attempts.
     fn shutdown_context(_ctx: &Ctx<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// Release runtime resources, tolerating partially completed setup and retries.
+    /// Release runtime-wide resources.
+    ///
+    /// Must support cleanup after failed setup and repeated cleanup attempts.
     fn shutdown(_runtime: &Runtime, _options: &Self::Options) -> Result<()> {
         Ok(())
     }
 }
 
-/// A static extension definition with asynchronous runtime and context callbacks.
+/// Defines a JavaScript module, context globals, or runtime resources for an async runtime.
 ///
-/// Register the extension type and its options with `with_extension` on
-/// `Extensions::async_builder()` and install into an [`AsyncRuntime`]. Registration itself
-/// is synchronous and does not run lifecycle callbacks or construct an instance.
-/// Options have the same constraints as for [`Extension`]. Lifecycle futures
-/// need not be `Send`, so implementations can use nonparallel runtimes and
-/// ordinary `async fn` methods borrowing the runtime, context, and options.
+/// Register the extension and its options with
+/// [`AsyncExtensionsBuilder::with_extension`](crate::AsyncExtensionsBuilder::with_extension).
+///
+/// Methods can be implemented with `async fn`; their futures need not be `Send`.
+///
+/// ```
+/// use rquickjs::{Ctx, Result};
+/// use rquickjs_extension::{AsyncExtension, AsyncExtensions, Module};
+///
+/// struct Greeting;
+/// impl AsyncExtension for Greeting {
+///     type Options = ();
+///
+///     fn id() -> &'static str { "greeting" }
+///
+///     fn module() -> Option<&'static Module<Self::Options>> {
+///         Some(&Module {
+///             name: "greeting",
+///             declare: |decl| { decl.declare("message")?; Ok(()) },
+///             evaluate: |_, exports, _| {
+///                 exports.export("message", "hello")?;
+///                 Ok(())
+///             },
+///         })
+///     }
+///
+///     async fn setup_context(ctx: &Ctx<'_>, _: &Self::Options) -> Result<()> {
+///         ctx.globals().set("greeting", "hello")
+///     }
+/// }
+///
+/// let extensions = AsyncExtensions::builder()
+///     .with_extension::<Greeting>(())
+///     .build()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[cfg(feature = "futures")]
 pub trait AsyncExtension: Send + Sync + 'static {
-    /// Configuration retained for runtime callbacks and cloned into context userdata.
+    /// Configuration passed to runtime callbacks and cloned into each context.
+    ///
+    /// Options are stored by Rust type. Use a distinct type for each configured extension.
     type Options: for<'js> JsLifetime<'js> + Clone + Send + Sync + 'static;
 
-    /// Stable prerequisite identity, independent of module import names.
+    /// Identifies this extension in dependency requirements, independently of import names.
     fn id() -> &'static str;
 
-    /// Extension IDs that must be registered earlier, across all scopes.
+    /// Extension IDs that must appear earlier in registration order, across all scopes.
     fn required_extensions() -> &'static [&'static str] {
         &[]
     }
 
-    /// Optional static module metadata. Returning `None` registers no import name.
+    /// The importable JavaScript module, or `None` for an extension without a module.
     fn module() -> Option<&'static Module<Self::Options>> {
         None
     }
 
-    /// Acquire runtime resources after registration checks have succeeded.
+    /// Set up runtime-wide resources.
     fn setup(
         _runtime: &AsyncRuntime,
         _options: &Self::Options,
@@ -112,7 +151,9 @@ pub trait AsyncExtension: Send + Sync + 'static {
         async { Ok(()) }
     }
 
-    /// Initialize context globals or userdata before publishing its options.
+    /// Set up globals and other context-local state.
+    ///
+    /// The provided options enter context userdata only after this method succeeds.
     fn setup_context<'js>(
         _ctx: &Ctx<'js>,
         _options: &Self::Options,
@@ -120,12 +161,16 @@ pub trait AsyncExtension: Send + Sync + 'static {
         async { Ok(()) }
     }
 
-    /// Release context resources, tolerating partially completed setup and retries.
+    /// Release context-local resources.
+    ///
+    /// Must support cleanup after failed setup and repeated cleanup attempts.
     fn shutdown_context<'js>(_ctx: &Ctx<'js>) -> impl Future<Output = Result<()>> {
         async { Ok(()) }
     }
 
-    /// Release runtime resources, tolerating partially completed setup and retries.
+    /// Release runtime-wide resources.
+    ///
+    /// Must support cleanup after failed setup and repeated cleanup attempts.
     fn shutdown(
         _runtime: &AsyncRuntime,
         _options: &Self::Options,
@@ -134,9 +179,12 @@ pub trait AsyncExtension: Send + Sync + 'static {
     }
 }
 
-/// Static JavaScript module metadata. `name` is an import name, not an extension ID.
+/// Declares and evaluates an importable JavaScript module.
 pub struct Module<O = ()> {
+    /// Declare the module's exported names.
     pub declare: fn(&Declarations) -> Result<()>,
+    /// Assign exports using the current context's options.
     pub evaluate: for<'js> fn(&Ctx<'js>, &Exports<'js>, &O) -> Result<()>,
+    /// Canonical JavaScript import name, independent of the extension ID.
     pub name: &'static str,
 }

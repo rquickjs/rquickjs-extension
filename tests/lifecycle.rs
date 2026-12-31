@@ -1,3 +1,6 @@
+#[cfg(feature = "futures")]
+use rquickjs_extension::AsyncExtensions;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     Arc, Mutex,
@@ -589,7 +592,7 @@ mod asynchronous {
     async fn async_setup_failure_preserves_primary_error_and_reverse_rollback_errors() {
         let options = Options::default();
         let runtime = AsyncRuntime::new().unwrap();
-        let result = Extensions::async_builder()
+        let result = AsyncExtensions::builder()
             .with_extension::<Probe<0>>(options.clone())
             .with_extension::<Probe<1>>(Options {
                 setup_fails: true,
@@ -628,7 +631,7 @@ mod asynchronous {
             ..Options::default()
         };
         let runtime = AsyncRuntime::new().unwrap();
-        let mut owner = Extensions::async_builder()
+        let mut owner = AsyncExtensions::builder()
             .with_extension::<Probe<0>>(options.clone())
             .with_extension::<Probe<1>>(Options {
                 init_fails: true,
@@ -726,7 +729,7 @@ mod asynchronous {
             let runtime = AsyncRuntime::new().unwrap();
             let events = WorkerOptions::default();
             let sync = Options::default();
-            let mut owner = Extensions::async_builder()
+            let mut owner = AsyncExtensions::builder()
                 .with_extension::<Probe<0>>(sync.clone())
                 .with_scope(
                     rquickjs_extension::AsyncExtensionScope::new()

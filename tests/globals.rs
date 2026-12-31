@@ -1,3 +1,6 @@
+#[cfg(feature = "futures")]
+use rquickjs_extension::AsyncExtensions;
+
 use rquickjs::{CatchResultExt, Context, Runtime};
 use rquickjs_extension::{globals_only, Extension, Extensions};
 
@@ -55,7 +58,7 @@ fn test_global() {
 #[tokio::test]
 async fn test_global_macro_async() {
     let runtime = rquickjs::AsyncRuntime::new().unwrap();
-    let mut owner = Extensions::async_builder()
+    let mut owner = AsyncExtensions::builder()
         .with_extension::<PrinterExtension2>(())
         .build()
         .unwrap()

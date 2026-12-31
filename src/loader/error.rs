@@ -1,11 +1,11 @@
 use std::fmt;
 
-/// An error constructing an extension registration set.
+/// An invalid extension configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
-    /// A canonical name or an optional-prefix name is registered more than once.
+    /// An import name is registered more than once.
     DuplicateName { name: String },
-    /// A required extension identity was not registered before its requester.
+    /// A required extension ID is missing or registered after the extension that needs it.
     MissingRequiredExtension {
         extension_id: &'static str,
         required_extension_id: &'static str,

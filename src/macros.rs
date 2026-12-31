@@ -1,7 +1,7 @@
-/// Define an unconfigured context-only extension with an explicit extension ID.
+/// Define an extension that sets context globals using `()` options.
 ///
-/// Implements [`Extension`](crate::Extension) and, when this crate's `futures`
-/// feature is enabled, `AsyncExtension`, using the same globals callback.
+/// Implements [`Extension`](crate::Extension) and, with the `futures` feature,
+/// `AsyncExtension`. The callback receives the context's global object.
 #[macro_export]
 macro_rules! globals_only {
     ($name:ident, $extension_id:expr, |$globals:ident| { $($t:tt)* }) => {

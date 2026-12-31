@@ -4,16 +4,16 @@ use crate::{
     BuildError,
 };
 
-/// Build a configured asynchronous extension set with explicit registration order.
+/// Registers and configures extensions implementing [`AsyncExtension`].
 ///
-/// Registration is synchronous and accepts only [`AsyncExtension`] definitions.
+/// Create with [`AsyncExtensions::builder`](crate::AsyncExtensions::builder).
 #[derive(Default)]
 pub struct AsyncExtensionsBuilder {
     base: BuilderBase<AsyncRegistration>,
 }
 
 impl AsyncExtensionsBuilder {
-    /// Register an asynchronous extension without running its lifecycle callbacks.
+    /// Register an extension with its options.
     #[must_use]
     pub fn with_extension<M>(mut self, options: M::Options) -> Self
     where
@@ -23,7 +23,7 @@ impl AsyncExtensionsBuilder {
         self
     }
 
-    /// Override the JavaScript import name, not the extension ID.
+    /// Register an extension under a different import name.
     #[must_use]
     pub fn with_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
     where
@@ -33,7 +33,7 @@ impl AsyncExtensionsBuilder {
         self
     }
 
-    /// Register an asynchronous extension without running its lifecycle callbacks.
+    /// Register an extension with its options.
     pub fn add_extension<M>(&mut self, options: M::Options) -> &mut Self
     where
         M: AsyncExtension,
@@ -41,7 +41,7 @@ impl AsyncExtensionsBuilder {
         self.process_extension::<M>(options, None)
     }
 
-    /// Override the JavaScript import name, not the extension ID.
+    /// Register an extension under a different import name.
     pub fn add_extension_named<M>(&mut self, options: M::Options, name: &'static str) -> &mut Self
     where
         M: AsyncExtension,
@@ -70,20 +70,21 @@ impl AsyncExtensionsBuilder {
         self
     }
 
+    /// Add the scope's extensions at this position in registration order.
     #[must_use]
     pub fn with_scope(mut self, scope: AsyncExtensionScope) -> Self {
         self.add_scope(scope);
         self
     }
 
-    /// Attach a scope at this point in installation and context setup order.
+    /// Add the scope's extensions at this position in registration order.
     pub fn add_scope(&mut self, scope: AsyncExtensionScope) -> &mut Self {
         self.base
             .add_scope(scope.builder.base, scope.optional_prefix);
         self
     }
 
-    /// Validate canonical/prefixed name collisions and required earlier extension IDs.
+    /// Build the extension set, rejecting duplicate import names or missing earlier requirements.
     pub fn build(self) -> std::result::Result<AsyncExtensions, BuildError> {
         let (base, registrations) = self.base.build()?;
         Ok(AsyncExtensions {
@@ -93,14 +94,13 @@ impl AsyncExtensionsBuilder {
     }
 }
 
-/// An asynchronous naming group, flattened at its insertion point in the parent builder.
+/// Groups async extensions under an optional import prefix.
 ///
-/// Scopes do not isolate options or installation state. Requirements use extension
-/// IDs, never import names or prefixes.
+/// A scope changes import names, not globals or options.
 ///
 /// ```
-/// use rquickjs_extension::{AsyncExtensionScope, Extensions};
-/// let extensions = Extensions::async_builder()
+/// use rquickjs_extension::{AsyncExtensionScope, AsyncExtensions};
+/// let extensions = AsyncExtensions::builder()
 ///     .with_scope(AsyncExtensionScope::new().with_optional_prefix("node:"))
 ///     .build()?;
 /// # Ok::<(), rquickjs_extension::BuildError>(())
@@ -112,22 +112,22 @@ pub struct AsyncExtensionScope {
 }
 
 impl AsyncExtensionScope {
+    /// Create an empty scope.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Accept both bare and prefixed imports for every module in this scope.
     ///
-    /// This applies to overridden import names and to registrations preceding
-    /// this call. An empty prefix adds no names; another call replaces it.
-    /// Relative imports follow rquickjs normalization before canonicalization.
+    /// Both names resolve to the same module instance within a context.
+    /// Applies to renamed modules too; another call replaces the prefix.
     #[must_use]
     pub fn with_optional_prefix(mut self, prefix: &'static str) -> Self {
         self.optional_prefix = Some(prefix);
         self
     }
 
-    /// Register an asynchronous extension without running its lifecycle callbacks.
+    /// Register an extension with its options.
     #[must_use]
     pub fn with_extension<M>(mut self, options: M::Options) -> Self
     where
@@ -137,7 +137,7 @@ impl AsyncExtensionScope {
         self
     }
 
-    /// Register an asynchronous extension with an overridden JavaScript import name.
+    /// Register an extension under a different import name.
     #[must_use]
     pub fn with_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
     where
@@ -147,7 +147,7 @@ impl AsyncExtensionScope {
         self
     }
 
-    /// Register an asynchronous extension without running its lifecycle callbacks.
+    /// Register an extension with its options.
     pub fn add_extension<M>(&mut self, options: M::Options) -> &mut Self
     where
         M: AsyncExtension,
@@ -156,7 +156,7 @@ impl AsyncExtensionScope {
         self
     }
 
-    /// Register an asynchronous extension with an overridden JavaScript import name.
+    /// Register an extension under a different import name.
     pub fn add_extension_named<M>(&mut self, options: M::Options, name: &'static str) -> &mut Self
     where
         M: AsyncExtension,

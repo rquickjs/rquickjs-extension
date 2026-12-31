@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Installation or cleanup failure. Multiple failures preserve lifecycle order.
+/// An error during runtime or context setup or shutdown.
 #[derive(Debug)]
 pub enum LifecycleError {
     WrongRuntime,

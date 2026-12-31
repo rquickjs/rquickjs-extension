@@ -1,34 +1,16 @@
 use super::{load_module_func, BuilderBase, ExtensionDefinition, ModuleRegistration};
 use crate::{module::ModuleDef, registration::SyncRegistration, BuildError, Extension, Extensions};
 
-/// Build a configured synchronous extension set with explicit registration order.
+/// Registers and configures extensions implementing [`Extension`].
 ///
-/// Use [`Extensions::builder`] for synchronous extensions and
-/// `Extensions::async_builder()` for asynchronous extensions. Both builders expose
-/// the same registration methods, but accept only their corresponding trait.
-///
-/// An async-only extension cannot be registered in a synchronous builder:
-/// ```compile_fail
-/// use rquickjs_extension::{AsyncExtension, Extensions};
-/// struct AsyncOnly;
-/// impl AsyncExtension for AsyncOnly {
-///     type Options = ();
-///     fn id() -> &'static str { "async-only" }
-/// }
-/// Extensions::builder().with_extension::<AsyncOnly>(());
-/// ```
-///
-/// Asynchronous scopes cannot be attached to a synchronous builder:
-/// ```compile_fail
-/// use rquickjs_extension::{AsyncExtensionScope, Extensions};
-/// Extensions::builder().with_scope(AsyncExtensionScope::new());
-/// ```
+/// Create with [`Extensions::builder`].
 #[derive(Default)]
 pub struct ExtensionsBuilder {
     base: BuilderBase<SyncRegistration>,
 }
 
 impl ExtensionsBuilder {
+    /// Register an extension with its options.
     #[must_use]
     pub fn with_extension<M>(mut self, options: M::Options) -> Self
     where
@@ -38,7 +20,7 @@ impl ExtensionsBuilder {
         self
     }
 
-    /// Override the JavaScript import name, not the extension ID.
+    /// Register an extension under a different import name.
     #[must_use]
     pub fn with_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
     where
@@ -48,6 +30,7 @@ impl ExtensionsBuilder {
         self
     }
 
+    /// Register an extension with its options.
     pub fn add_extension<M>(&mut self, options: M::Options) -> &mut Self
     where
         M: Extension,
@@ -55,6 +38,7 @@ impl ExtensionsBuilder {
         self.process_extension::<M>(options, None)
     }
 
+    /// Register an extension under a different import name.
     pub fn add_extension_named<M>(&mut self, options: M::Options, name: &'static str) -> &mut Self
     where
         M: Extension,
@@ -83,20 +67,21 @@ impl ExtensionsBuilder {
         self
     }
 
+    /// Add the scope's extensions at this position in registration order.
     #[must_use]
     pub fn with_scope(mut self, scope: ExtensionScope) -> Self {
         self.add_scope(scope);
         self
     }
 
-    /// Attach a scope at this point in installation and context setup order.
+    /// Add the scope's extensions at this position in registration order.
     pub fn add_scope(&mut self, scope: ExtensionScope) -> &mut Self {
         self.base
             .add_scope(scope.builder.base, scope.optional_prefix);
         self
     }
 
-    /// Validate canonical/prefixed name collisions and required earlier extension IDs.
+    /// Build the extension set, rejecting duplicate import names or missing earlier requirements.
     pub fn build(self) -> std::result::Result<Extensions, BuildError> {
         let (base, registrations) = self.base.build()?;
         Ok(Extensions {
@@ -106,10 +91,9 @@ impl ExtensionsBuilder {
     }
 }
 
-/// A synchronous naming group, flattened at its insertion point in the parent builder.
+/// Groups extensions under an optional import prefix.
 ///
-/// Scopes do not isolate options or installation state. Requirements use extension
-/// IDs, never import names or prefixes.
+/// A scope changes import names, not globals or options.
 ///
 /// ```
 /// use rquickjs_extension::{Extensions, ExtensionScope};
@@ -125,21 +109,22 @@ pub struct ExtensionScope {
 }
 
 impl ExtensionScope {
+    /// Create an empty scope.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Accept both bare and prefixed imports for every module in this scope.
     ///
-    /// This applies to overridden import names and to registrations preceding
-    /// this call. An empty prefix adds no names; another call replaces it.
-    /// Relative imports follow rquickjs normalization before canonicalization.
+    /// Both names resolve to the same module instance within a context.
+    /// Applies to renamed modules too; another call replaces the prefix.
     #[must_use]
     pub fn with_optional_prefix(mut self, prefix: &'static str) -> Self {
         self.optional_prefix = Some(prefix);
         self
     }
 
+    /// Register an extension with its options.
     #[must_use]
     pub fn with_extension<M>(mut self, options: M::Options) -> Self
     where
@@ -149,6 +134,7 @@ impl ExtensionScope {
         self
     }
 
+    /// Register an extension under a different import name.
     #[must_use]
     pub fn with_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
     where
@@ -158,6 +144,7 @@ impl ExtensionScope {
         self
     }
 
+    /// Register an extension with its options.
     pub fn add_extension<M>(&mut self, options: M::Options) -> &mut Self
     where
         M: Extension,
@@ -166,6 +153,7 @@ impl ExtensionScope {
         self
     }
 
+    /// Register an extension under a different import name.
     pub fn add_extension_named<M>(&mut self, options: M::Options, name: &'static str) -> &mut Self
     where
         M: Extension,

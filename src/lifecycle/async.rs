@@ -9,6 +9,9 @@ where
     R: rquickjs::loader::Resolver + 'static,
     L: rquickjs::loader::Loader + 'static,
 {
+    /// Set up the extensions and configure the runtime's module loader.
+    ///
+    /// On failure, clean up attempted extensions in reverse registration order.
     pub async fn setup(
         self,
         runtime: &AsyncRuntime,
@@ -55,8 +58,9 @@ where
     }
 }
 
-/// Async runtime-bound installation. Call [`Self::shutdown`] explicitly.
-/// Cleanup failure retains options and contexts for a later shutdown attempt.
+/// Manages extension resources and initialized contexts for an [`AsyncRuntime`].
+///
+/// Call [`Self::shutdown`] explicitly; dropping this value does not run cleanup.
 #[must_use = "installed extensions require explicit shutdown"]
 pub struct AsyncExtensionsLifecycle {
     runtime: AsyncRuntime,
@@ -66,6 +70,9 @@ pub struct AsyncExtensionsLifecycle {
 }
 
 impl AsyncExtensionsLifecycle {
+    /// Initialize the extensions in a context from this runtime before running JavaScript.
+    ///
+    /// A tracked context cannot be initialized again, even if its setup failed.
     pub async fn setup_context(
         &mut self,
         context: &AsyncContext,
@@ -102,11 +109,10 @@ impl AsyncExtensionsLifecycle {
             .map_err(LifecycleError::Job)?
     }
 
-    /// Clean up one tracked context without shutting down runtime resources.
+    /// Clean up one tracked context, leaving runtime resources and other contexts active.
     ///
-    /// Success releases the retained context clone. Failure or cancellation retains
-    /// it for retry, without preventing setup of other contexts. Partially set-up
-    /// contexts are supported; reinitializing a successfully removed context is not.
+    /// Accepts contexts whose setup failed. After an error or cancellation, retry
+    /// with this method or [`Self::shutdown`]. Reinitializing a removed context is unsupported.
     pub async fn shutdown_context(
         &mut self,
         context: &AsyncContext,
@@ -153,6 +159,10 @@ impl AsyncExtensionsLifecycle {
         errors
     }
 
+    /// Clean up tracked contexts, then runtime resources, in reverse setup order.
+    ///
+    /// Cleanup continues after errors; call again to retry. Once shutdown starts,
+    /// no new contexts can be initialized. Successful shutdown is idempotent.
     pub async fn shutdown(&mut self) -> std::result::Result<(), LifecycleError> {
         if self.phase == Phase::Closed {
             return Ok(());

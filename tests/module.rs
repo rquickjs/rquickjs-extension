@@ -1,4 +1,7 @@
 #[cfg(feature = "futures")]
+use rquickjs_extension::AsyncExtensions;
+
+#[cfg(feature = "futures")]
 use rquickjs::{AsyncContext, AsyncRuntime};
 use rquickjs::{Context, Module as JsModule, Runtime};
 use rquickjs_extension::{Extension, Extensions, LifecycleError, Module};
@@ -67,7 +70,7 @@ async fn test_extension() {
         let options = PrinterOptions {
             target: target.into(),
         };
-        let builder = Extensions::async_builder();
+        let builder = AsyncExtensions::builder();
         let builder = if name == "printer" {
             builder.with_extension::<PrinterExtension>(options)
         } else {
