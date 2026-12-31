@@ -2,14 +2,13 @@ use rquickjs::{
     loader::{BuiltinLoader, BuiltinResolver},
     Context, Ctx, Module as JsModule, Object, Promise, Runtime,
 };
-use rquickjs_extension::{
-    BuildError, ContextInstallation, Extension, ExtensionBuilder, ExtensionScope, Installation,
-    Module,
-};
+use rquickjs_extension::{BuildError, Extension, ExtensionBuilder, ExtensionScope, Module};
 
 struct Native;
 
 impl Extension for Native {
+    type Options = ();
+
     fn id() -> &'static str {
         "native"
     }
@@ -28,31 +27,25 @@ impl Extension for Native {
             },
         })
     }
-
-    fn options(self) {}
 }
 
-struct Global(&'static str);
+struct Global;
 
-impl Extension<String> for Global {
+impl Extension for Global {
+    type Options = String;
+
     fn id() -> &'static str {
         "global"
     }
 
-    fn options(self) -> String {
-        self.0.to_string()
-    }
-
-    fn installation(_: &String) -> impl Installation<String> + 'static {
-        ContextInstallation::new(|ctx, options: &String| {
-            let globals = ctx.globals();
-            let mut order = globals
-                .get::<_, Option<String>>("initialization")?
-                .unwrap_or_default();
-            order.push_str(options);
-            order.push(';');
-            globals.set("initialization", order)
-        })
+    fn setup_context(ctx: &Ctx<'_>, options: &String) -> rquickjs::Result<()> {
+        let globals = ctx.globals();
+        let mut order = globals
+            .get::<_, Option<String>>("initialization")?
+            .unwrap_or_default();
+        order.push_str(options);
+        order.push(';');
+        globals.set("initialization", order)
     }
 }
 
@@ -71,8 +64,8 @@ fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
         .with_scope(
             ExtensionScope::new()
                 .with_optional_prefix("node:")
-                .with_extension_named(Native, "fs")
-                .with_extension_named(Native, "fs/promises"),
+                .with_extension_named::<Native>((), "fs")
+                .with_extension_named::<Native>((), "fs/promises"),
         )
         .build()
         .unwrap();
@@ -84,7 +77,7 @@ fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
     for (context, first_name, second_name) in
         [(&first, "node:fs", "fs"), (&second, "fs", "node:fs")]
     {
-        owner.init_context(context).unwrap();
+        owner.setup_context(context).unwrap();
         context.with(|ctx| {
             assert_module(
                 &ctx,
@@ -112,16 +105,16 @@ fn aliases_share_one_module_per_context_but_subpaths_are_distinct() {
 fn scopes_limit_public_names_and_preserve_resolver_fallback() {
     let mut node = ExtensionScope::new()
         .with_optional_prefix("old:")
-        .with_extension_named(Native, "fs")
+        .with_extension_named::<Native>((), "fs")
         .with_optional_prefix("node:");
-    node.add_extension_named(Native, "fs/promises");
+    node.add_extension_named::<Native>((), "fs/promises");
     let mut web = ExtensionScope::new().with_optional_prefix("web:");
-    web.add_extension(Native);
-    let mut builder = ExtensionBuilder::new().with_extension_named(Native, "sqlite");
+    web.add_extension::<Native>(());
+    let mut builder = ExtensionBuilder::new().with_extension_named::<Native>((), "sqlite");
     builder.add_scope(node).add_scope(web).add_scope(
         ExtensionScope::new()
             .with_optional_prefix("")
-            .with_extension_named(Native, "plain"),
+            .with_extension_named::<Native>((), "plain"),
     );
     let extensions = builder.build().unwrap().with_loader(
         BuiltinResolver::default().with_module("node:external"),
@@ -130,7 +123,7 @@ fn scopes_limit_public_names_and_preserve_resolver_fallback() {
     let runtime = Runtime::new().unwrap();
     let mut owner = extensions.install(&runtime).unwrap();
     let context = Context::full(&runtime).unwrap();
-    owner.init_context(&context).unwrap();
+    owner.setup_context(&context).unwrap();
     context.with(|ctx| {
         for (public, canonical) in [
             ("fs", "fs"),
@@ -197,10 +190,10 @@ fn duplicate_public_names_are_rejected_regardless_of_registration_order() {
                     builder.add_scope(
                         ExtensionScope::new()
                             .with_optional_prefix(prefix)
-                            .with_extension_named(Native, name),
+                            .with_extension_named::<Native>((), name),
                     );
                 } else {
-                    builder.add_extension_named(Native, name);
+                    builder.add_extension_named::<Native>((), name);
                 }
             }
             assert_eq!(
@@ -216,8 +209,8 @@ fn duplicate_public_names_are_rejected_regardless_of_registration_order() {
             .with_scope(
                 ExtensionScope::new()
                     .with_optional_prefix("node:")
-                    .with_extension_named(Native, first)
-                    .with_extension_named(Native, second),
+                    .with_extension_named::<Native>((), first)
+                    .with_extension_named::<Native>((), second),
             )
             .build();
         assert_eq!(
@@ -232,16 +225,16 @@ fn duplicate_public_names_are_rejected_regardless_of_registration_order() {
 #[test]
 fn scoped_globals_preserve_initialization_order_without_registering_names() {
     let extensions = ExtensionBuilder::new()
-        .with_extension(Global("before"))
+        .with_extension::<Global>("before".into())
         .with_scope(
             ExtensionScope::new()
                 .with_optional_prefix("node:")
-                .with_extension(Global("scoped"))
-                .with_extension_named(Global("named"), "globals-only")
-                .with_extension_named(Global("same-name"), "fs")
-                .with_extension_named(Native, "fs"),
+                .with_extension::<Global>("scoped".into())
+                .with_extension_named::<Global>("named".into(), "globals-only")
+                .with_extension_named::<Global>("same-name".into(), "fs")
+                .with_extension_named::<Native>((), "fs"),
         )
-        .with_extension(Global("after"))
+        .with_extension::<Global>("after".into())
         .build()
         .unwrap();
     let runtime = Runtime::new().unwrap();
@@ -249,7 +242,7 @@ fn scoped_globals_preserve_initialization_order_without_registering_names() {
     let first = Context::full(&runtime).unwrap();
     let second = Context::full(&runtime).unwrap();
     for context in [&first, &second] {
-        owner.init_context(context).unwrap();
+        owner.setup_context(context).unwrap();
         context.with(|ctx| {
             assert_eq!(
                 ctx.eval::<String, _>("initialization").unwrap(),

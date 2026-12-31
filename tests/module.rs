@@ -1,29 +1,17 @@
 #[cfg(feature = "futures")]
 use rquickjs::{AsyncContext, AsyncRuntime};
 use rquickjs::{Context, Module as JsModule, Runtime};
-use rquickjs_extension::{
-    ContextInstallation, Extension, ExtensionBuilder, Installation, InstallationError, Module,
-};
+use rquickjs_extension::{Extension, ExtensionBuilder, InstallationError, Module};
 
 use self::common::{Printer, PrinterOptions};
 
 mod common;
 
-struct PrinterExtension {
-    options: PrinterOptions,
-}
+struct PrinterExtension;
 
-impl PrinterExtension {
-    pub fn new<T: Into<String>>(target: T) -> Self {
-        Self {
-            options: PrinterOptions {
-                target: target.into(),
-            },
-        }
-    }
-}
+impl Extension for PrinterExtension {
+    type Options = PrinterOptions;
 
-impl Extension<PrinterOptions> for PrinterExtension {
     fn id() -> &'static str {
         "printer-extension"
     }
@@ -42,18 +30,32 @@ impl Extension<PrinterOptions> for PrinterExtension {
         })
     }
 
-    fn options(self) -> PrinterOptions {
-        self.options
+    fn setup_context(ctx: &rquickjs::Ctx<'_>, options: &PrinterOptions) -> rquickjs::Result<()> {
+        // Options are passed directly, not installed before setup.
+        assert!(ctx.userdata::<PrinterOptions>().is_none());
+        ctx.globals()
+            .set("global_printer", Printer::new(options.target.clone()))?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "futures")]
+impl rquickjs_extension::AsyncExtension for PrinterExtension {
+    type Options = PrinterOptions;
+
+    fn id() -> &'static str {
+        <Self as Extension>::id()
     }
 
-    fn installation(_: &PrinterOptions) -> impl Installation<PrinterOptions> + 'static {
-        ContextInstallation::new(|ctx, options: &PrinterOptions| {
-            // On a fresh context, options are passed directly, not installed before setup.
-            assert!(ctx.userdata::<PrinterOptions>().is_none());
-            let globals = ctx.globals();
-            globals.set("global_printer", Printer::new(options.target.clone()))?;
-            Ok(())
-        })
+    fn module() -> Option<&'static Module<PrinterOptions>> {
+        <Self as Extension>::module()
+    }
+
+    async fn setup_context(
+        ctx: &rquickjs::Ctx<'_>,
+        options: &PrinterOptions,
+    ) -> rquickjs::Result<()> {
+        <Self as Extension>::setup_context(ctx, options)
     }
 }
 
@@ -62,17 +64,19 @@ impl Extension<PrinterOptions> for PrinterExtension {
 async fn test_extension() {
     for (name, target) in [("printer", "john"), ("custom_printer", "arnold")] {
         let rt = AsyncRuntime::new().unwrap();
-        let extension = PrinterExtension::new(target);
+        let options = PrinterOptions {
+            target: target.into(),
+        };
         let builder = ExtensionBuilder::new();
         let builder = if name == "printer" {
-            builder.with_extension(extension)
+            builder.with_async_extension::<PrinterExtension>(options)
         } else {
-            builder.with_extension_named(extension, name)
+            builder.with_async_extension_named::<PrinterExtension>(options, name)
         };
         let extensions = builder.build().unwrap();
         let mut owner = extensions.async_install(&rt).await.unwrap();
         let ctx = AsyncContext::full(&rt).await.unwrap();
-        owner.init_context(&ctx).await.unwrap();
+        owner.setup_context(&ctx).await.unwrap();
 
         ctx.async_with(async move |ctx| {
             assert_eq!(ctx.userdata::<PrinterOptions>().unwrap().target, target);
@@ -104,13 +108,15 @@ async fn test_extension() {
 fn test_installation_is_reusable_across_contexts() {
     let rt = Runtime::new().unwrap();
     let extensions = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("john"))
+        .with_extension::<PrinterExtension>(PrinterOptions {
+            target: "john".into(),
+        })
         .build()
         .unwrap();
     let mut owner = extensions.install(&rt).unwrap();
 
     let first = Context::full(&rt).unwrap();
-    owner.init_context(&first).unwrap();
+    owner.setup_context(&first).unwrap();
     first.with(|ctx| {
         let mut options = ctx.remove_userdata::<PrinterOptions>().unwrap().unwrap();
         options.target = "jane".to_string();
@@ -118,7 +124,7 @@ fn test_installation_is_reusable_across_contexts() {
     });
 
     let second = Context::full(&rt).unwrap();
-    owner.init_context(&second).unwrap();
+    owner.setup_context(&second).unwrap();
 
     for (context, expected) in [(&first, "jane"), (&second, "john")] {
         context.with(|ctx| {
@@ -154,7 +160,9 @@ fn test_import_before_initialization_returns_a_javascript_error() {
 
     let rt = Runtime::new().unwrap();
     let extensions = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("john"))
+        .with_extension::<PrinterExtension>(PrinterOptions {
+            target: "john".into(),
+        })
         .build()
         .unwrap();
     let mut owner = extensions.install(&rt).unwrap();
@@ -175,7 +183,7 @@ fn test_import_before_initialization_returns_a_javascript_error() {
         assert!(message.starts_with("ReferenceError:"), "{message}");
         assert!(message.contains("printer"), "{message}");
         assert!(
-            message.contains("call init_context() on the installed extensions"),
+            message.contains("call setup_context() on the installed extensions"),
             "{message}"
         );
     });
@@ -188,41 +196,40 @@ fn test_installation_is_reusable_after_callback_failure() {
 
     struct FalliblePrinter;
 
-    impl Extension<PrinterOptions> for FalliblePrinter {
+    impl Extension for FalliblePrinter {
+        type Options = PrinterOptions;
+
         fn id() -> &'static str {
-            PrinterExtension::id()
+            <PrinterExtension as Extension>::id()
         }
 
-        fn installation(_: &PrinterOptions) -> impl Installation<PrinterOptions> + 'static {
-            ContextInstallation::new(|ctx, options: &PrinterOptions| {
-                PrinterExtension::installation(options).init_context(ctx, options)?;
-                let guard = ctx.userdata::<i32>();
-                ctx.store_userdata(options.clone())?;
-                drop(guard);
-                Ok(())
-            })
-        }
-
-        fn options(self) -> PrinterOptions {
-            PrinterOptions {
-                target: "john".to_string(),
-            }
+        fn setup_context(
+            ctx: &rquickjs::Ctx<'_>,
+            options: &PrinterOptions,
+        ) -> rquickjs::Result<()> {
+            <PrinterExtension as Extension>::setup_context(ctx, options)?;
+            let guard = ctx.userdata::<i32>();
+            ctx.store_userdata(options.clone())?;
+            drop(guard);
+            Ok(())
         }
     }
 
     let rt = Runtime::new().unwrap();
     let extensions = ExtensionBuilder::new()
-        .with_extension(FalliblePrinter)
+        .with_extension::<FalliblePrinter>(PrinterOptions {
+            target: "john".into(),
+        })
         .build()
         .unwrap();
     let mut owner = extensions.install(&rt).unwrap();
     let first = Context::full(&rt).unwrap();
     first.with(|ctx| ctx.store_userdata(1_i32).unwrap());
     assert!(matches!(
-        owner.init_context(&first),
+        owner.setup_context(&first),
         Err(InstallationError::Lifecycle {
             extension_id: "printer-extension",
-            operation: "init_context",
+            operation: "setup_context",
             source: Error::UserData(_),
         })
     ));
@@ -232,7 +239,7 @@ fn test_installation_is_reusable_after_callback_failure() {
     });
 
     let second = Context::full(&rt).unwrap();
-    owner.init_context(&second).unwrap();
+    owner.setup_context(&second).unwrap();
     second.with(|ctx| {
         assert_eq!(ctx.userdata::<PrinterOptions>().unwrap().target, "john");
         assert_eq!(

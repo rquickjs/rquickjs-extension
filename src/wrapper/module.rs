@@ -3,16 +3,17 @@ use rquickjs::{
     Ctx, Error, Exception, JsLifetime, Result,
 };
 
-use crate::Extension;
+#[cfg(feature = "futures")]
+use crate::AsyncExtension;
+use crate::{Extension, Module};
 
-pub(crate) struct ModuleDefWrapper<T, O> {
-    _marker: std::marker::PhantomData<(T, O)>,
+pub(crate) struct ModuleDefWrapper<T> {
+    _marker: std::marker::PhantomData<T>,
 }
 
-impl<T, O> ModuleDef for ModuleDefWrapper<T, O>
+impl<T> ModuleDef for ModuleDefWrapper<T>
 where
-    T: Extension<O>,
-    for<'js> O: JsLifetime<'js> + 'static,
+    T: Extension,
 {
     fn declare(decl: &Declarations) -> Result<()> {
         let module = T::module().ok_or_else(|| Error::new_loading(T::id()))?;
@@ -21,15 +22,47 @@ where
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         let module = T::module().ok_or_else(|| Error::new_loading(T::id()))?;
-        let options = ctx.userdata::<O>().ok_or_else(|| {
-            Exception::throw_reference(
-                ctx,
-                &format!(
-                    "Missing options for extension `{}`; call init_context() on the installed extensions before importing modules",
-                    T::id()
-                ),
-            )
-        })?;
-        (module.evaluate)(ctx, exports, &options)
+        evaluate_module(ctx, exports, T::id(), module)
     }
+}
+
+#[cfg(feature = "futures")]
+pub(crate) struct AsyncModuleDefWrapper<T> {
+    _marker: std::marker::PhantomData<T>,
+}
+
+#[cfg(feature = "futures")]
+impl<T> ModuleDef for AsyncModuleDefWrapper<T>
+where
+    T: AsyncExtension,
+{
+    fn declare(decl: &Declarations) -> Result<()> {
+        let module = T::module().ok_or_else(|| Error::new_loading(T::id()))?;
+        (module.declare)(decl)
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        let module = T::module().ok_or_else(|| Error::new_loading(T::id()))?;
+        evaluate_module(ctx, exports, T::id(), module)
+    }
+}
+
+fn evaluate_module<'js, O>(
+    ctx: &Ctx<'js>,
+    exports: &Exports<'js>,
+    extension_id: &'static str,
+    module: &Module<O>,
+) -> Result<()>
+where
+    O: JsLifetime<'js> + 'static,
+{
+    let options = ctx.userdata::<O>().ok_or_else(|| {
+        Exception::throw_reference(
+            ctx,
+            &format!(
+                "Missing options for extension `{extension_id}`; call setup_context() on the installed extensions before importing modules",
+            ),
+        )
+    })?;
+    (module.evaluate)(ctx, exports, &options)
 }

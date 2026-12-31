@@ -1,6 +1,6 @@
-use rquickjs::JsLifetime;
-
 use super::ExtensionBuilder;
+#[cfg(feature = "futures")]
+use crate::AsyncExtension;
 use crate::Extension;
 
 /// A naming group, flattened at its insertion point in the parent builder.
@@ -38,40 +38,82 @@ impl ExtensionScope {
     }
 
     #[must_use]
-    pub fn with_extension<O, M>(mut self, extension: M) -> Self
+    pub fn with_extension<M>(mut self, options: M::Options) -> Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.builder.add_extension(extension);
+        self.builder.add_extension::<M>(options);
         self
     }
 
     #[must_use]
-    pub fn with_extension_named<O, M>(mut self, extension: M, name: &'static str) -> Self
+    pub fn with_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.builder.add_extension_named(extension, name);
+        self.builder.add_extension_named::<M>(options, name);
         self
     }
 
-    pub fn add_extension<O, M>(&mut self, extension: M) -> &mut Self
+    pub fn add_extension<M>(&mut self, options: M::Options) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.builder.add_extension(extension);
+        self.builder.add_extension::<M>(options);
         self
     }
 
-    pub fn add_extension_named<O, M>(&mut self, extension: M, name: &'static str) -> &mut Self
+    pub fn add_extension_named<M>(&mut self, options: M::Options, name: &'static str) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.builder.add_extension_named(extension, name);
+        self.builder.add_extension_named::<M>(options, name);
+        self
+    }
+
+    /// Register an asynchronous extension without running its lifecycle callbacks.
+    #[cfg(feature = "futures")]
+    #[must_use]
+    pub fn with_async_extension<M>(mut self, options: M::Options) -> Self
+    where
+        M: AsyncExtension,
+    {
+        self.builder.add_async_extension::<M>(options);
+        self
+    }
+
+    /// Register an asynchronous extension with an overridden JavaScript import name.
+    #[cfg(feature = "futures")]
+    #[must_use]
+    pub fn with_async_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
+    where
+        M: AsyncExtension,
+    {
+        self.builder.add_async_extension_named::<M>(options, name);
+        self
+    }
+
+    /// Register an asynchronous extension without running its lifecycle callbacks.
+    #[cfg(feature = "futures")]
+    pub fn add_async_extension<M>(&mut self, options: M::Options) -> &mut Self
+    where
+        M: AsyncExtension,
+    {
+        self.builder.add_async_extension::<M>(options);
+        self
+    }
+
+    /// Register an asynchronous extension with an overridden JavaScript import name.
+    #[cfg(feature = "futures")]
+    pub fn add_async_extension_named<M>(
+        &mut self,
+        options: M::Options,
+        name: &'static str,
+    ) -> &mut Self
+    where
+        M: AsyncExtension,
+    {
+        self.builder.add_async_extension_named::<M>(options, name);
         self
     }
 }

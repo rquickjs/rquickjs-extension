@@ -3,7 +3,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use rquickjs::{
     loader::{Loader, Resolver},
     module::{Module as JsModule, ModuleDef},
-    Ctx, JsLifetime, Result,
+    Ctx, Result,
 };
 
 pub use self::error::BuildError;
@@ -11,6 +11,8 @@ pub use self::loader::ModuleLoader;
 pub use self::resolver::ModuleResolver;
 pub use self::scope::ExtensionScope;
 use crate::{installation::InstallationRegistration, wrapper::ModuleDefWrapper, Extension};
+#[cfg(feature = "futures")]
+use crate::{wrapper::AsyncModuleDefWrapper, AsyncExtension};
 
 mod error;
 #[allow(clippy::module_inception)]
@@ -38,8 +40,10 @@ fn load_module_func<D: ModuleDef>(ctx: Ctx<'_>, name: Vec<u8>) -> Result<JsModul
 
 /// Validated definitions, ready to install into one host-supplied runtime.
 ///
-/// Installation state is not created until `install` or `async_install` is called.
-/// Context initialization and explicit shutdown belong to the returned owner.
+/// Registered options are retained without constructing extension instances or
+/// running lifecycle callbacks until installation. Synchronous registrations require a
+/// `Runtime`; asynchronous registrations require an `AsyncRuntime`. Context
+/// initialization and explicit shutdown belong to the returned owner.
 #[must_use = "extension definitions must be installed into a runtime"]
 pub struct Extensions<R = ModuleResolver, L = ModuleLoader> {
     pub(crate) resolver: R,
@@ -74,40 +78,80 @@ impl ExtensionBuilder {
     }
 
     #[must_use]
-    pub fn with_extension<O, M>(mut self, extension: M) -> Self
+    pub fn with_extension<M>(mut self, options: M::Options) -> Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.process_extension(extension, None);
+        self.process_extension::<M>(options, None);
         self
     }
 
     /// Override the JavaScript import name, not the extension ID.
     #[must_use]
-    pub fn with_extension_named<O, M>(mut self, extension: M, name: &'static str) -> Self
+    pub fn with_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.process_extension(extension, Some(name));
+        self.process_extension::<M>(options, Some(name));
         self
     }
 
-    pub fn add_extension<O, M>(&mut self, extension: M) -> &mut Self
+    pub fn add_extension<M>(&mut self, options: M::Options) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.process_extension(extension, None)
+        self.process_extension::<M>(options, None)
     }
 
-    pub fn add_extension_named<O, M>(&mut self, extension: M, name: &'static str) -> &mut Self
+    pub fn add_extension_named<M>(&mut self, options: M::Options, name: &'static str) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
-        self.process_extension(extension, Some(name))
+        self.process_extension::<M>(options, Some(name))
+    }
+
+    /// Register an asynchronous extension without running its lifecycle callbacks.
+    #[cfg(feature = "futures")]
+    #[must_use]
+    pub fn with_async_extension<M>(mut self, options: M::Options) -> Self
+    where
+        M: AsyncExtension,
+    {
+        self.process_async_extension::<M>(options, None);
+        self
+    }
+
+    /// Register an asynchronous extension with an overridden JavaScript import name.
+    #[cfg(feature = "futures")]
+    #[must_use]
+    pub fn with_async_extension_named<M>(mut self, options: M::Options, name: &'static str) -> Self
+    where
+        M: AsyncExtension,
+    {
+        self.process_async_extension::<M>(options, Some(name));
+        self
+    }
+
+    /// Register an asynchronous extension without running its lifecycle callbacks.
+    #[cfg(feature = "futures")]
+    pub fn add_async_extension<M>(&mut self, options: M::Options) -> &mut Self
+    where
+        M: AsyncExtension,
+    {
+        self.process_async_extension::<M>(options, None)
+    }
+
+    /// Register an asynchronous extension with an overridden JavaScript import name.
+    #[cfg(feature = "futures")]
+    pub fn add_async_extension_named<M>(
+        &mut self,
+        options: M::Options,
+        name: &'static str,
+    ) -> &mut Self
+    where
+        M: AsyncExtension,
+    {
+        self.process_async_extension::<M>(options, Some(name))
     }
 
     #[must_use]
@@ -132,20 +176,41 @@ impl ExtensionBuilder {
         self
     }
 
-    fn process_extension<O, M>(&mut self, extension: M, name: Option<&'static str>) -> &mut Self
+    fn process_extension<M>(&mut self, options: M::Options, name: Option<&'static str>) -> &mut Self
     where
-        for<'js> O: JsLifetime<'js> + Clone + Send + Sync + 'static,
-        M: Extension<O>,
+        M: Extension,
     {
         let module = M::module().map(|module| ModuleRegistration {
             name: name.unwrap_or(module.name),
-            load: load_module_func::<ModuleDefWrapper<M, O>>,
+            load: load_module_func::<ModuleDefWrapper<M>>,
             optional_prefix: None,
         });
         self.registrations.push(ExtensionRegistration {
             required_extensions: M::required_extensions(),
             module,
-            installation: InstallationRegistration::new::<M, O>(extension.options()),
+            installation: InstallationRegistration::new::<M>(options),
+        });
+        self
+    }
+
+    #[cfg(feature = "futures")]
+    fn process_async_extension<M>(
+        &mut self,
+        options: M::Options,
+        name: Option<&'static str>,
+    ) -> &mut Self
+    where
+        M: AsyncExtension,
+    {
+        let module = M::module().map(|module| ModuleRegistration {
+            name: name.unwrap_or(module.name),
+            load: load_module_func::<AsyncModuleDefWrapper<M>>,
+            optional_prefix: None,
+        });
+        self.registrations.push(ExtensionRegistration {
+            required_extensions: M::required_extensions(),
+            module,
+            installation: InstallationRegistration::new_async::<M>(options),
         });
         self
     }

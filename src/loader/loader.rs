@@ -7,8 +7,7 @@ use rquickjs::{
 
 use super::ModuleLoadFn;
 
-/// Rquickjs [`Loader`](rquickjs::loader::Loader) for modules
-/// defined using [`Extension`](crate::Extension).
+/// Rquickjs [`Loader`](rquickjs::loader::Loader) for registered extension modules.
 pub struct ModuleLoader {
     modules: HashMap<&'static str, ModuleLoadFn>,
 }

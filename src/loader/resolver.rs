@@ -5,8 +5,7 @@ use rquickjs::{
     Ctx, Error, Result,
 };
 
-/// Rquickjs [`Resolver`](rquickjs::loader::Resolver) for modules
-/// defined using [`Extension`](crate::Extension).
+/// Rquickjs [`Resolver`](rquickjs::loader::Resolver) for registered extension modules.
 pub struct ModuleResolver {
     inner: BuiltinResolver,
     names: HashMap<String, &'static str>,

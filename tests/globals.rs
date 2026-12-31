@@ -1,42 +1,24 @@
 use rquickjs::{CatchResultExt, Context, Runtime};
-use rquickjs_extension::{
-    globals_only, ContextInstallation, Extension, ExtensionBuilder, Installation,
-};
+use rquickjs_extension::{globals_only, Extension, ExtensionBuilder};
 
 use self::common::{Printer, PrinterOptions};
 
 mod common;
 
-struct PrinterExtension {
-    options: PrinterOptions,
-}
+struct PrinterExtension;
 
-impl PrinterExtension {
-    pub fn new<T: Into<String>>(target: T) -> Self {
-        Self {
-            options: PrinterOptions {
-                target: target.into(),
-            },
-        }
-    }
-}
+impl Extension for PrinterExtension {
+    type Options = PrinterOptions;
 
-impl Extension<PrinterOptions> for PrinterExtension {
     fn id() -> &'static str {
         "printer-extension"
     }
 
-    fn options(self) -> PrinterOptions {
-        self.options
-    }
-
-    fn installation(_: &PrinterOptions) -> impl Installation<PrinterOptions> + 'static {
-        ContextInstallation::new(|ctx, options: &PrinterOptions| {
-            let globals = ctx.globals();
-            assert!(ctx.userdata::<PrinterOptions>().is_none());
-            globals.set("global_printer", Printer::new(options.target.clone()))?;
-            Ok(())
-        })
+    fn setup_context(ctx: &rquickjs::Ctx<'_>, options: &PrinterOptions) -> rquickjs::Result<()> {
+        let globals = ctx.globals();
+        assert!(ctx.userdata::<PrinterOptions>().is_none());
+        globals.set("global_printer", Printer::new(options.target.clone()))?;
+        Ok(())
     }
 }
 
@@ -50,12 +32,14 @@ globals_only!(PrinterExtension2, "printer-global", |globals| {
 fn test_global() {
     let rt = Runtime::new().unwrap();
     let extensions = ExtensionBuilder::new()
-        .with_extension(PrinterExtension::new("world"))
+        .with_extension::<PrinterExtension>(PrinterOptions {
+            target: "world".into(),
+        })
         .build()
         .unwrap();
     let mut owner = extensions.install(&rt).unwrap();
     let context = Context::full(&rt).unwrap();
-    owner.init_context(&context).unwrap();
+    owner.setup_context(&context).unwrap();
 
     context.with(|ctx| {
         let result = ctx
@@ -71,7 +55,7 @@ fn test_global() {
 fn test_global_macro() {
     let rt = Runtime::new().unwrap();
     let extensions = ExtensionBuilder::new()
-        .with_extension(PrinterExtension2)
+        .with_extension::<PrinterExtension2>(())
         .build()
         .unwrap();
     let mut owner = extensions.install(&rt).unwrap();
@@ -79,7 +63,7 @@ fn test_global_macro() {
     let second = Context::full(&rt).unwrap();
 
     for context in [&first, &second] {
-        owner.init_context(context).unwrap();
+        owner.setup_context(context).unwrap();
         context.with(|ctx| {
             let result: String = ctx.eval("global_printer.print()").catch(&ctx).unwrap();
             assert_eq!(result, "hello emile");

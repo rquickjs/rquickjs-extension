@@ -1,190 +1,157 @@
 //! Explicit, runtime-bound extension installation and cleanup.
 //!
-//! Owners require explicit shutdown. Dropping an owner only drops ordinary Rust
-//! state; it does not run lifecycle callbacks or remove a runtime promise hook.
+//! Owners require explicit shutdown. Dropping only drops ordinary Rust state;
+//! it does not run lifecycle callbacks. Extensions manage their own runtime hooks.
 
 use std::fmt;
 
-use rquickjs::{runtime::PromiseHook, Context, Ctx, JsLifetime, Result, Runtime};
+use crate::Extension;
+use rquickjs::{Context, Ctx, Result, Runtime};
 
+#[cfg(feature = "futures")]
+use crate::AsyncExtension;
 #[cfg(feature = "futures")]
 use rquickjs::{AsyncContext, AsyncRuntime};
 #[cfg(feature = "futures")]
 use std::{future::Future, pin::Pin, task::Poll};
 
-/// Runtime-owned Rust resources belonging to an extension.
-///
-/// JavaScript values belong in real context userdata, not in this state. Cleanup
-/// must tolerate partially completed setup (including the failing callback), and
-/// repeated cleanup when an earlier shutdown attempt failed.
-///
-/// `promise_hook` is taken exactly once, before setup. Its closure must tolerate
-/// contexts that have not yet been initialized. `requires_async` must report
-/// whether the synchronous setup/shutdown methods are insufficient.
-pub trait Installation<O = ()>: Send + Sync + 'static {
-    fn requires_async(&self) -> bool {
-        false
-    }
-    fn setup(&mut self) -> Result<()> {
-        Ok(())
-    }
-    fn init_context(&self, _ctx: &Ctx<'_>, _options: &O) -> Result<()> {
-        Ok(())
-    }
-    fn shutdown_context(&self, _ctx: &Ctx<'_>) -> Result<()> {
-        Ok(())
-    }
-    fn shutdown(&mut self) -> Result<()> {
-        Ok(())
-    }
-    fn promise_hook(&mut self) -> Option<PromiseHook> {
-        None
-    }
-
-    #[cfg(feature = "futures")]
-    fn async_setup(&mut self) -> impl Future<Output = Result<()>> + Send {
-        async { self.setup() }
-    }
-
-    #[cfg(feature = "futures")]
-    fn async_shutdown(&mut self) -> impl Future<Output = Result<()>> + Send {
-        async { self.shutdown() }
-    }
-}
-
-impl<O> Installation<O> for () {}
-
-/// An installation that only initializes context globals or userdata.
-pub struct ContextInstallation<O = ()> {
-    callback: for<'js> fn(&Ctx<'js>, &O) -> Result<()>,
-}
-
-impl<O> ContextInstallation<O> {
-    pub fn new(callback: for<'js> fn(&Ctx<'js>, &O) -> Result<()>) -> Self {
-        Self { callback }
-    }
-}
-
-impl<O: 'static> Installation<O> for ContextInstallation<O> {
-    fn init_context(&self, ctx: &Ctx<'_>, options: &O) -> Result<()> {
-        (self.callback)(ctx, options)
-    }
-}
-
 #[cfg(feature = "futures")]
-type LifecycleFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+type LifecycleFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-trait ErasedInstallation: Send + Sync {
-    fn requires_async(&self) -> bool;
-    fn setup(&mut self) -> Result<()>;
-    fn init_context(&self, ctx: &Ctx<'_>) -> Result<()>;
+trait ErasedExtension: Send + Sync {
+    fn setup(&self, runtime: &Runtime) -> Result<()>;
+    fn setup_context(&self, ctx: &Ctx<'_>) -> Result<()>;
     fn shutdown_context(&self, ctx: &Ctx<'_>) -> Result<()>;
-    fn shutdown(&mut self) -> Result<()>;
-    fn promise_hook(&mut self) -> Option<PromiseHook>;
-    #[cfg(feature = "futures")]
-    fn async_setup(&mut self) -> LifecycleFuture<'_>;
-    #[cfg(feature = "futures")]
-    fn async_shutdown(&mut self) -> LifecycleFuture<'_>;
+    fn shutdown(&self, runtime: &Runtime) -> Result<()>;
 }
 
-struct InstallationState<I, O> {
-    installation: I,
-    options: O,
+struct ExtensionState<M: Extension> {
+    options: M::Options,
 }
 
-impl<I, O> ErasedInstallation for InstallationState<I, O>
-where
-    I: Installation<O>,
-    O: for<'js> JsLifetime<'js> + Clone + Send + Sync + 'static,
-{
-    fn requires_async(&self) -> bool {
-        self.installation.requires_async()
+impl<M: Extension> ErasedExtension for ExtensionState<M> {
+    fn setup(&self, runtime: &Runtime) -> Result<()> {
+        M::setup(runtime, &self.options)
     }
-    fn setup(&mut self) -> Result<()> {
-        self.installation.setup()
-    }
-    fn init_context(&self, ctx: &Ctx<'_>) -> Result<()> {
+    fn setup_context(&self, ctx: &Ctx<'_>) -> Result<()> {
         let options = self.options.clone();
-        self.installation.init_context(ctx, &options)?;
+        M::setup_context(ctx, &options)?;
         ctx.store_userdata(options)?;
         Ok(())
     }
     fn shutdown_context(&self, ctx: &Ctx<'_>) -> Result<()> {
-        self.installation.shutdown_context(ctx)
+        M::shutdown_context(ctx)
     }
-    fn shutdown(&mut self) -> Result<()> {
-        self.installation.shutdown()
-    }
-    fn promise_hook(&mut self) -> Option<PromiseHook> {
-        self.installation.promise_hook()
-    }
-    #[cfg(feature = "futures")]
-    fn async_setup(&mut self) -> LifecycleFuture<'_> {
-        Box::pin(self.installation.async_setup())
-    }
-    #[cfg(feature = "futures")]
-    fn async_shutdown(&mut self) -> LifecycleFuture<'_> {
-        Box::pin(self.installation.async_shutdown())
+    fn shutdown(&self, runtime: &Runtime) -> Result<()> {
+        M::shutdown(runtime, &self.options)
     }
 }
 
-/// A deferred factory: constructing or building definitions never creates state.
+#[cfg(feature = "futures")]
+trait ErasedAsyncExtension: Send + Sync {
+    fn setup<'a>(&'a self, runtime: &'a AsyncRuntime) -> LifecycleFuture<'a>;
+    fn setup_context<'a, 'js>(&'a self, ctx: &'a Ctx<'js>) -> LifecycleFuture<'a>;
+    fn shutdown_context<'a, 'js>(&'a self, ctx: &'a Ctx<'js>) -> LifecycleFuture<'a>;
+    fn shutdown<'a>(&'a self, runtime: &'a AsyncRuntime) -> LifecycleFuture<'a>;
+}
+
+#[cfg(feature = "futures")]
+struct AsyncExtensionState<M: AsyncExtension> {
+    options: M::Options,
+}
+
+#[cfg(feature = "futures")]
+impl<M: AsyncExtension> ErasedAsyncExtension for AsyncExtensionState<M> {
+    fn setup<'a>(&'a self, runtime: &'a AsyncRuntime) -> LifecycleFuture<'a> {
+        Box::pin(M::setup(runtime, &self.options))
+    }
+    fn setup_context<'a, 'js>(&'a self, ctx: &'a Ctx<'js>) -> LifecycleFuture<'a> {
+        Box::pin(async move {
+            let options = self.options.clone();
+            M::setup_context(ctx, &options).await?;
+            ctx.store_userdata(options)?;
+            Ok(())
+        })
+    }
+    fn shutdown_context<'a, 'js>(&'a self, ctx: &'a Ctx<'js>) -> LifecycleFuture<'a> {
+        Box::pin(M::shutdown_context(ctx))
+    }
+    fn shutdown<'a>(&'a self, runtime: &'a AsyncRuntime) -> LifecycleFuture<'a> {
+        Box::pin(M::shutdown(runtime, &self.options))
+    }
+}
+
+enum RegistrationKind {
+    Sync(Box<dyn ErasedExtension>),
+    #[cfg(feature = "futures")]
+    Async(Box<dyn ErasedAsyncExtension>),
+}
+
 pub(crate) struct InstallationRegistration {
     pub(crate) id: &'static str,
-    factory: Box<dyn FnOnce() -> Box<dyn ErasedInstallation> + Send + Sync>,
+    kind: RegistrationKind,
 }
 
 impl InstallationRegistration {
-    pub(crate) fn new<M, O>(options: O) -> Self
-    where
-        M: crate::Extension<O>,
-        O: for<'js> JsLifetime<'js> + Clone + Send + Sync + 'static,
-    {
+    pub(crate) fn new<M: Extension>(options: M::Options) -> Self {
         Self {
             id: M::id(),
-            factory: Box::new(move || {
-                Box::new(InstallationState {
-                    installation: M::installation(&options),
-                    options,
-                })
-            }),
+            kind: RegistrationKind::Sync(Box::new(ExtensionState::<M> { options })),
+        }
+    }
+
+    #[cfg(feature = "futures")]
+    pub(crate) fn new_async<M: AsyncExtension>(options: M::Options) -> Self {
+        Self {
+            id: M::id(),
+            kind: RegistrationKind::Async(Box::new(AsyncExtensionState::<M> { options })),
         }
     }
 }
 
-struct Entry {
+struct Entry<S> {
     id: &'static str,
-    state: Box<dyn ErasedInstallation>,
+    state: S,
 }
 
-fn create_states(registrations: Vec<InstallationRegistration>) -> Vec<Entry> {
+type SyncEntry = Entry<Box<dyn ErasedExtension>>;
+#[cfg(feature = "futures")]
+type AsyncEntry = Entry<Box<dyn ErasedAsyncExtension>>;
+
+fn sync_entries(
+    registrations: Vec<InstallationRegistration>,
+) -> std::result::Result<Vec<SyncEntry>, InstallationError> {
     registrations
         .into_iter()
-        .map(|registration| Entry {
-            id: registration.id,
-            state: (registration.factory)(),
+        .map(|registration| match registration.kind {
+            RegistrationKind::Sync(state) => Ok(Entry {
+                id: registration.id,
+                state,
+            }),
+            #[cfg(feature = "futures")]
+            RegistrationKind::Async(_) => Err(InstallationError::AsyncRequired {
+                extension_id: registration.id,
+            }),
         })
         .collect()
 }
 
-fn collect_hook(
-    entries: &mut [Entry],
-) -> std::result::Result<Option<PromiseHook>, InstallationError> {
-    let mut hook = None;
-    let mut first = None;
-    for entry in entries {
-        if let Some(next) = entry.state.promise_hook() {
-            if let Some(first) = first {
-                return Err(InstallationError::HookConflict {
-                    first,
-                    second: entry.id,
-                });
-            }
-            first = Some(entry.id);
-            hook = Some(next);
-        }
-    }
-    Ok(hook)
+#[cfg(feature = "futures")]
+fn async_entries(
+    registrations: Vec<InstallationRegistration>,
+) -> std::result::Result<Vec<AsyncEntry>, InstallationError> {
+    registrations
+        .into_iter()
+        .map(|registration| match registration.kind {
+            RegistrationKind::Async(state) => Ok(Entry {
+                id: registration.id,
+                state,
+            }),
+            RegistrationKind::Sync(_) => Err(InstallationError::SyncRequired {
+                extension_id: registration.id,
+            }),
+        })
+        .collect()
 }
 
 /// Installation or cleanup failure. Multiple failures preserve lifecycle order.
@@ -193,14 +160,13 @@ pub enum InstallationError {
     AsyncRequired {
         extension_id: &'static str,
     },
+    SyncRequired {
+        extension_id: &'static str,
+    },
     WrongRuntime,
     ContextAlreadyInitialized,
     Closed,
     Closing,
-    HookConflict {
-        first: &'static str,
-        second: &'static str,
-    },
     Lifecycle {
         extension_id: &'static str,
         operation: &'static str,
@@ -216,16 +182,15 @@ impl fmt::Display for InstallationError {
             Self::AsyncRequired { extension_id } => {
                 write!(f, "extension {extension_id:?} requires async installation")
             }
+            Self::SyncRequired { extension_id } => {
+                write!(f, "extension {extension_id:?} requires synchronous installation; register its AsyncExtension implementation for an async runtime")
+            }
             Self::WrongRuntime => f.write_str("context belongs to another runtime"),
             Self::ContextAlreadyInitialized => {
                 f.write_str("context initialization was already attempted")
             }
             Self::Closed => f.write_str("installation is closed"),
             Self::Closing => f.write_str("installation cleanup is incomplete"),
-            Self::HookConflict { first, second } => write!(
-                f,
-                "extensions {first:?} and {second:?} both supply a promise hook"
-            ),
             Self::Lifecycle {
                 extension_id,
                 operation,
@@ -298,15 +263,13 @@ struct RetainedContext<C> {
 }
 
 /// Runtime-bound synchronous installation. Call [`Self::shutdown`] explicitly.
-///
-/// Failed context initialization is retained and cannot be retried. Shutdown
-/// failure retains all state and contexts; another shutdown retries cleanup.
+/// Failed context setup is retained and cannot be retried. Shutdown failure
+/// retains options and contexts so another shutdown can retry cleanup.
 #[must_use = "installed extensions require explicit shutdown"]
 pub struct InstalledExtensions {
     runtime: Runtime,
-    entries: Vec<Entry>,
+    entries: Vec<SyncEntry>,
     contexts: Vec<RetainedContext<Context>>,
-    owns_hook: bool,
     phase: Phase,
 }
 
@@ -319,36 +282,23 @@ where
         self,
         runtime: &Runtime,
     ) -> std::result::Result<InstalledExtensions, InstallationError> {
-        let mut entries = create_states(self.registrations);
-        for entry in &entries {
-            if entry.state.requires_async() {
-                return Err(InstallationError::AsyncRequired {
-                    extension_id: entry.id,
-                });
-            }
-        }
-        let hook = collect_hook(&mut entries)?;
+        let entries = sync_entries(self.registrations)?;
         for index in 0..entries.len() {
-            if let Err(source) = entries[index].state.setup() {
+            if let Err(source) = entries[index].state.setup(runtime) {
                 let mut errors = vec![lifecycle(entries[index].id, "setup", source)];
-                for entry in entries[..=index].iter_mut().rev() {
-                    if let Err(source) = entry.state.shutdown() {
+                for entry in entries[..=index].iter().rev() {
+                    if let Err(source) = entry.state.shutdown(runtime) {
                         errors.push(lifecycle(entry.id, "shutdown", source));
                     }
                 }
                 finish(errors)?;
             }
         }
-        let owns_hook = hook.is_some();
         runtime.set_loader(self.resolver, self.loader);
-        if owns_hook {
-            runtime.set_promise_hook(hook);
-        }
         Ok(InstalledExtensions {
             runtime: runtime.clone(),
             entries,
             contexts: Vec::new(),
-            owns_hook,
             phase: Phase::Open,
         })
     }
@@ -358,43 +308,37 @@ where
         self,
         runtime: &AsyncRuntime,
     ) -> std::result::Result<AsyncInstalledExtensions, InstallationError> {
-        let mut entries = create_states(self.registrations);
-        let hook = collect_hook(&mut entries)?;
+        let entries = async_entries(self.registrations)?;
         for index in 0..entries.len() {
             let mut errors = Vec::new();
-            let result =
-                drive_lifecycle(runtime, entries[index].state.async_setup(), &mut errors).await;
-            if let Err(source) = result {
-                errors.insert(0, lifecycle(entries[index].id, "async_setup", source));
+            if let Err(source) =
+                drive_lifecycle(runtime, entries[index].state.setup(runtime), &mut errors).await
+            {
+                errors.insert(0, lifecycle(entries[index].id, "setup", source));
             }
             if !errors.is_empty() {
-                for entry in entries[..=index].iter_mut().rev() {
+                for entry in entries[..=index].iter().rev() {
                     if let Err(source) =
-                        drive_lifecycle(runtime, entry.state.async_shutdown(), &mut errors).await
+                        drive_lifecycle(runtime, entry.state.shutdown(runtime), &mut errors).await
                     {
-                        errors.push(lifecycle(entry.id, "async_shutdown", source));
+                        errors.push(lifecycle(entry.id, "shutdown", source));
                     }
                 }
                 finish(errors)?;
             }
         }
-        let owns_hook = hook.is_some();
         runtime.set_loader(self.resolver, self.loader).await;
-        if owns_hook {
-            runtime.set_promise_hook(hook).await;
-        }
         Ok(AsyncInstalledExtensions {
             runtime: runtime.clone(),
             entries,
             contexts: Vec::new(),
-            owns_hook,
             phase: Phase::Open,
         })
     }
 }
 
 impl InstalledExtensions {
-    pub fn init_context(
+    pub fn setup_context(
         &mut self,
         context: &Context,
     ) -> std::result::Result<(), InstallationError> {
@@ -417,8 +361,8 @@ impl InstalledExtensions {
                 retained.attempted += 1;
                 entry
                     .state
-                    .init_context(&ctx)
-                    .map_err(|source| lifecycle(entry.id, "init_context", source))?;
+                    .setup_context(&ctx)
+                    .map_err(|source| lifecycle(entry.id, "setup_context", source))?;
             }
             Ok(())
         })
@@ -439,16 +383,12 @@ impl InstalledExtensions {
                 }
             });
         }
-        for entry in self.entries.iter_mut().rev() {
-            if let Err(source) = entry.state.shutdown() {
+        for entry in self.entries.iter().rev() {
+            if let Err(source) = entry.state.shutdown(&self.runtime) {
                 errors.push(lifecycle(entry.id, "shutdown", source));
             }
         }
         finish(errors)?;
-        if self.owns_hook {
-            self.runtime.set_promise_hook(None);
-            self.owns_hook = false;
-        }
         self.entries.clear();
         self.contexts.clear();
         self.phase = Phase::Closed;
@@ -456,22 +396,20 @@ impl InstalledExtensions {
     }
 }
 
-/// Async runtime-bound installation. Dropping does not perform async cleanup.
-///
-/// As with [`InstalledExtensions`], explicit shutdown is retryable after failure.
+/// Async runtime-bound installation. Call [`Self::shutdown`] explicitly.
+/// Cleanup failure retains options and contexts for a later shutdown attempt.
 #[cfg(feature = "futures")]
 #[must_use = "installed extensions require explicit shutdown"]
 pub struct AsyncInstalledExtensions {
     runtime: AsyncRuntime,
-    entries: Vec<Entry>,
+    entries: Vec<AsyncEntry>,
     contexts: Vec<RetainedContext<AsyncContext>>,
-    owns_hook: bool,
     phase: Phase,
 }
 
 #[cfg(feature = "futures")]
 impl AsyncInstalledExtensions {
-    pub async fn init_context(
+    pub async fn setup_context(
         &mut self,
         context: &AsyncContext,
     ) -> std::result::Result<(), InstallationError> {
@@ -480,7 +418,7 @@ impl AsyncInstalledExtensions {
             return Err(InstallationError::WrongRuntime);
         }
         context
-            .with(|ctx| {
+            .async_with(async |ctx| {
                 let id = ctx.as_raw().as_ptr() as usize;
                 if self.contexts.iter().any(|context| context.id == id) {
                     return Err(InstallationError::ContextAlreadyInitialized);
@@ -495,12 +433,14 @@ impl AsyncInstalledExtensions {
                     retained.attempted += 1;
                     entry
                         .state
-                        .init_context(&ctx)
-                        .map_err(|source| lifecycle(entry.id, "init_context", source))?;
+                        .setup_context(&ctx)
+                        .await
+                        .map_err(|source| lifecycle(entry.id, "setup_context", source))?;
                 }
                 Ok(())
             })
             .await
+            .map_err(InstallationError::Job)?
     }
 
     pub async fn shutdown(&mut self) -> std::result::Result<(), InstallationError> {
@@ -510,29 +450,32 @@ impl AsyncInstalledExtensions {
         self.phase = Phase::Closing;
         let mut errors = Vec::new();
         for retained in self.contexts.iter().rev() {
-            retained
+            let result = retained
                 .context
-                .with(|ctx| {
+                .async_with(async |ctx| {
                     for entry in self.entries[..retained.attempted].iter().rev() {
-                        if let Err(source) = entry.state.shutdown_context(&ctx) {
+                        if let Err(source) = entry.state.shutdown_context(&ctx).await {
                             errors.push(lifecycle(entry.id, "shutdown_context", source));
                         }
                     }
                 })
                 .await;
+            if let Err(error) = result {
+                errors.push(InstallationError::Job(error));
+            }
         }
-        for entry in self.entries.iter_mut().rev() {
-            if let Err(source) =
-                drive_lifecycle(&self.runtime, entry.state.async_shutdown(), &mut errors).await
+        for entry in self.entries.iter().rev() {
+            if let Err(source) = drive_lifecycle(
+                &self.runtime,
+                entry.state.shutdown(&self.runtime),
+                &mut errors,
+            )
+            .await
             {
-                errors.push(lifecycle(entry.id, "async_shutdown", source));
+                errors.push(lifecycle(entry.id, "shutdown", source));
             }
         }
         finish(errors)?;
-        if self.owns_hook {
-            self.runtime.set_promise_hook(None).await;
-            self.owns_hook = false;
-        }
         self.entries.clear();
         self.contexts.clear();
         self.phase = Phase::Closed;
@@ -549,7 +492,6 @@ async fn drive_lifecycle(
 ) -> Result<()> {
     let mut drive = Box::pin(runtime.drive());
     std::future::poll_fn(|cx| {
-        // Poll cleanup first so unrelated runtime activity cannot delay completion.
         if let Poll::Ready(result) = future.as_mut().poll(cx) {
             return Poll::Ready(result);
         }

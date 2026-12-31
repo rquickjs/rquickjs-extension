@@ -13,6 +13,8 @@ impl<const REQUIRES: bool> Native<REQUIRES> {
 }
 
 impl<const REQUIRES: bool> Extension for Native<REQUIRES> {
+    type Options = ();
+
     fn id() -> &'static str {
         if REQUIRES {
             "consumer-extension"
@@ -32,8 +34,6 @@ impl<const REQUIRES: bool> Extension for Native<REQUIRES> {
             &[]
         }
     }
-
-    fn options(self) {}
 }
 
 struct GlobalProvider;
@@ -42,6 +42,8 @@ globals_only!(GlobalProvider, "provider-extension", |_globals| { Ok(()) });
 struct GlobalConsumer<const SELF: bool>;
 
 impl<const SELF: bool> Extension for GlobalConsumer<SELF> {
+    type Options = ();
+
     fn id() -> &'static str {
         "global-consumer"
     }
@@ -53,8 +55,6 @@ impl<const SELF: bool> Extension for GlobalConsumer<SELF> {
             &["provider-extension", "consumer-extension"]
         }
     }
-
-    fn options(self) {}
 }
 
 fn assert_missing(
@@ -74,23 +74,23 @@ fn assert_missing(
 #[test]
 fn missing_late_and_self_requirements_are_rejected() {
     for builder in [
-        ExtensionBuilder::new().with_extension_named(Native::<true>, "renamed-consumer"),
+        ExtensionBuilder::new().with_extension_named::<Native<true>>((), "renamed-consumer"),
         ExtensionBuilder::new()
-            .with_extension(Native::<true>)
-            .with_scope(ExtensionScope::new().with_extension(GlobalProvider)),
+            .with_extension::<Native<true>>(())
+            .with_scope(ExtensionScope::new().with_extension::<GlobalProvider>(())),
     ] {
         assert_missing(builder, "consumer-extension", "provider-extension");
     }
     assert_missing(
         ExtensionBuilder::new()
-            .with_extension(Native::<false>)
-            .with_extension_named(GlobalConsumer::<false>, "renamed-globals")
-            .with_extension(Native::<true>),
+            .with_extension::<Native<false>>(())
+            .with_extension_named::<GlobalConsumer<false>>((), "renamed-globals")
+            .with_extension::<Native<true>>(()),
         "global-consumer",
         "consumer-extension",
     );
     assert_missing(
-        ExtensionBuilder::new().with_extension(GlobalConsumer::<true>),
+        ExtensionBuilder::new().with_extension::<GlobalConsumer<true>>(()),
         "global-consumer",
         "global-consumer",
     );
@@ -99,15 +99,15 @@ fn missing_late_and_self_requirements_are_rejected() {
 #[test]
 fn matching_import_names_do_not_satisfy_extension_requirements() {
     for builder in [
-        ExtensionBuilder::new().with_extension_named(Native::<false>, "consumer-extension"),
+        ExtensionBuilder::new().with_extension_named::<Native<false>>((), "consumer-extension"),
         ExtensionBuilder::new().with_scope(
             ExtensionScope::new()
                 .with_optional_prefix("consumer-")
-                .with_extension_named(Native::<false>, "extension"),
+                .with_extension_named::<Native<false>>((), "extension"),
         ),
     ] {
         assert_missing(
-            builder.with_extension(GlobalConsumer::<false>),
+            builder.with_extension::<GlobalConsumer<false>>(()),
             "global-consumer",
             "consumer-extension",
         );

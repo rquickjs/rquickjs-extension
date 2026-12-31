@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use rquickjs::{runtime::PromiseHook, Context, Ctx, Error, JsLifetime, Result, Runtime};
-use rquickjs_extension::{Extension, ExtensionBuilder, Installation, InstallationError};
+use rquickjs_extension::{Extension, ExtensionBuilder, InstallationError};
 
 #[derive(Clone, Default, JsLifetime)]
 struct Options {
@@ -14,35 +14,125 @@ struct Options {
     cleanup_fails: Arc<AtomicBool>,
     setup_fails: bool,
     init_fails: bool,
-    requires_async: bool,
     hook: bool,
 }
 
-struct Probe<const N: usize>(Options);
+struct Probe<const N: usize>;
 
-impl<const N: usize> Extension<Options> for Probe<N> {
+#[derive(Default, JsLifetime)]
+struct ContextState([Option<Options>; 3]);
+
+impl<const N: usize> Probe<N> {
+    fn record(options: &Options, operation: &str) {
+        options
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("{}:{operation}", <Self as Extension>::id()));
+    }
+
+    fn setup_resources(options: &Options) -> Result<()> {
+        Self::record(options, "setup");
+        if options.setup_fails {
+            Err(Error::Unknown)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn shutdown_resources(options: &Options) -> Result<()> {
+        Self::record(options, "shutdown");
+        if options.cleanup_fails.load(SeqCst) {
+            Err(Error::Unknown)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<const N: usize> Extension for Probe<N> {
+    type Options = Options;
+
     fn id() -> &'static str {
         ["a", "b", "c"][N]
     }
 
-    fn options(self) -> Options {
-        self.0
+    fn setup(runtime: &Runtime, options: &Options) -> Result<()> {
+        if options.hook {
+            runtime.set_promise_hook(Some(counting_hook(options.hook_calls.clone())));
+        }
+        Self::setup_resources(options)
     }
 
-    fn installation(options: &Options) -> impl Installation<Options> + 'static {
-        let state = Self(options.clone());
-        state.record("factory");
-        state
+    fn setup_context(ctx: &Ctx<'_>, options: &Options) -> Result<()> {
+        let name: String = ctx.globals().get("name")?;
+        Self::record(options, &format!("init:{name}"));
+        assert!(ctx.userdata::<Options>().is_none() || N > 0);
+        // Keep cleanup state even when setup fails before options are published.
+        let mut state = ctx
+            .remove_userdata::<ContextState>()?
+            .map(|state| *state)
+            .unwrap_or_default();
+        state.0[N] = Some(options.clone());
+        ctx.store_userdata(state)?;
+        if N == 0 {
+            ctx.store_userdata(DropMarker(options.drops.clone()))?;
+        }
+        if options.init_fails {
+            Err(Error::Unknown)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn shutdown_context(ctx: &Ctx<'_>) -> Result<()> {
+        let state = ctx.userdata::<ContextState>().unwrap();
+        let options = state.0[N].as_ref().unwrap();
+        let name: String = ctx.globals().get("name")?;
+        Self::record(options, &format!("context_shutdown:{name}"));
+        assert!(ctx.userdata::<DropMarker>().is_some());
+        if options.cleanup_fails.load(SeqCst) {
+            Err(Error::Unknown)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn shutdown(runtime: &Runtime, options: &Options) -> Result<()> {
+        Self::shutdown_resources(options)?;
+        if options.hook {
+            runtime.set_promise_hook(None);
+        }
+        Ok(())
     }
 }
 
-impl<const N: usize> Probe<N> {
-    fn record(&self, operation: &str) {
-        self.0
-            .events
-            .lock()
-            .unwrap()
-            .push(format!("{}:{operation}", Self::id()));
+#[cfg(feature = "futures")]
+impl<const N: usize> rquickjs_extension::AsyncExtension for Probe<N> {
+    type Options = Options;
+
+    fn id() -> &'static str {
+        <Self as Extension>::id()
+    }
+
+    async fn setup(_: &rquickjs::AsyncRuntime, options: &Options) -> Result<()> {
+        tokio::task::yield_now().await;
+        Self::setup_resources(options)
+    }
+
+    async fn setup_context(ctx: &Ctx<'_>, options: &Options) -> Result<()> {
+        tokio::task::yield_now().await;
+        <Self as Extension>::setup_context(ctx, options)
+    }
+
+    async fn shutdown_context(ctx: &Ctx<'_>) -> Result<()> {
+        tokio::task::yield_now().await;
+        <Self as Extension>::shutdown_context(ctx)
+    }
+
+    async fn shutdown(_: &rquickjs::AsyncRuntime, options: &Options) -> Result<()> {
+        tokio::task::yield_now().await;
+        Self::shutdown_resources(options)
     }
 }
 
@@ -52,62 +142,6 @@ struct DropMarker(Arc<AtomicUsize>);
 impl Drop for DropMarker {
     fn drop(&mut self) {
         self.0.fetch_add(1, SeqCst);
-    }
-}
-
-impl<const N: usize> Installation<Options> for Probe<N> {
-    fn requires_async(&self) -> bool {
-        self.0.requires_async
-    }
-
-    fn setup(&mut self) -> Result<()> {
-        self.record("setup");
-        if self.0.setup_fails {
-            Err(Error::Unknown)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn init_context(&self, ctx: &Ctx<'_>, options: &Options) -> Result<()> {
-        let name: String = ctx.globals().get("name")?;
-        self.record(&format!("init:{name}"));
-        assert!(ctx.userdata::<Options>().is_none() || N > 0);
-        if N == 0 {
-            ctx.store_userdata(DropMarker(options.drops.clone()))?;
-        }
-        if self.0.init_fails {
-            Err(Error::Unknown)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn shutdown_context(&self, ctx: &Ctx<'_>) -> Result<()> {
-        let name: String = ctx.globals().get("name")?;
-        self.record(&format!("context_shutdown:{name}"));
-        assert!(ctx.userdata::<DropMarker>().is_some());
-        if self.0.cleanup_fails.load(SeqCst) {
-            Err(Error::Unknown)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn shutdown(&mut self) -> Result<()> {
-        self.record("shutdown");
-        if self.0.cleanup_fails.load(SeqCst) {
-            Err(Error::Unknown)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn promise_hook(&mut self) -> Option<PromiseHook> {
-        self.record("hook");
-        self.0
-            .hook
-            .then(|| counting_hook(self.0.hook_calls.clone()))
     }
 }
 
@@ -135,28 +169,18 @@ fn take_events(options: &Options) -> Vec<String> {
 fn deferred_setup_multiple_contexts_and_reverse_teardown() {
     let options = Options::default();
     let definitions = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(options.clone()))
-        .with_extension(Probe::<1>(options.clone()))
+        .with_extension::<Probe<0>>(options.clone())
+        .with_extension::<Probe<1>>(options.clone())
         .build()
         .unwrap();
     assert!(take_events(&options).is_empty());
 
     let runtime = Runtime::new().unwrap();
     let mut owner = definitions.install(&runtime).unwrap();
-    assert_eq!(
-        take_events(&options),
-        [
-            "a:factory",
-            "b:factory",
-            "a:hook",
-            "b:hook",
-            "a:setup",
-            "b:setup"
-        ]
-    );
+    assert_eq!(take_events(&options), ["a:setup", "b:setup"]);
     for name in ["first", "second"] {
         let context = context(&runtime, name);
-        owner.init_context(&context).unwrap();
+        owner.setup_context(&context).unwrap();
         context.with(|ctx| assert!(ctx.userdata::<Options>().is_some()));
         // Only the owner's clone survives this iteration.
     }
@@ -193,30 +217,27 @@ fn rejects_wrong_runtime_repeated_context_and_closed_owner() {
     let runtime = Runtime::new().unwrap();
     let other = Runtime::new().unwrap();
     let mut owner = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(options.clone()))
+        .with_extension::<Probe<0>>(options.clone())
         .build()
         .unwrap()
         .install(&runtime)
         .unwrap();
     let foreign = context(&other, "foreign");
     assert!(matches!(
-        owner.init_context(&foreign),
+        owner.setup_context(&foreign),
         Err(InstallationError::WrongRuntime)
     ));
     let local = context(&runtime, "local");
-    owner.init_context(&local).unwrap();
+    owner.setup_context(&local).unwrap();
     assert!(matches!(
-        owner.init_context(&local),
+        owner.setup_context(&local),
         Err(InstallationError::ContextAlreadyInitialized)
     ));
-    assert_eq!(
-        take_events(&options),
-        ["a:factory", "a:hook", "a:setup", "a:init:local"]
-    );
+    assert_eq!(take_events(&options), ["a:setup", "a:init:local"]);
     owner.shutdown().unwrap();
     let fresh = context(&runtime, "fresh");
     assert!(matches!(
-        owner.init_context(&fresh),
+        owner.setup_context(&fresh),
         Err(InstallationError::Closed)
     ));
     owner.shutdown().unwrap();
@@ -231,12 +252,12 @@ fn setup_failure_rolls_back_only_attempted_extensions_in_reverse() {
     let options = Options::default();
     let runtime = Runtime::new().unwrap();
     let result = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(options.clone()))
-        .with_extension(Probe::<1>(Options {
+        .with_extension::<Probe<0>>(options.clone())
+        .with_extension::<Probe<1>>(Options {
             setup_fails: true,
             ..options.clone()
-        }))
-        .with_extension(Probe::<2>(options.clone()))
+        })
+        .with_extension::<Probe<2>>(options.clone())
         .build()
         .unwrap()
         .install(&runtime);
@@ -250,18 +271,7 @@ fn setup_failure_rolls_back_only_attempted_extensions_in_reverse() {
     ));
     assert_eq!(
         take_events(&options),
-        [
-            "a:factory",
-            "b:factory",
-            "c:factory",
-            "a:hook",
-            "b:hook",
-            "c:hook",
-            "a:setup",
-            "b:setup",
-            "b:shutdown",
-            "a:shutdown",
-        ]
+        ["a:setup", "b:setup", "b:shutdown", "a:shutdown",]
     );
 }
 
@@ -275,24 +285,24 @@ fn failed_context_is_retained_and_cleanup_errors_are_aggregated_and_retryable() 
     };
     let runtime = Runtime::new().unwrap();
     let mut owner = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(options.clone()))
-        .with_extension(Probe::<1>(failing.clone()))
-        .with_extension(Probe::<2>(options.clone()))
+        .with_extension::<Probe<0>>(options.clone())
+        .with_extension::<Probe<1>>(failing.clone())
+        .with_extension::<Probe<2>>(options.clone())
         .build()
         .unwrap()
         .install(&runtime)
         .unwrap();
     let failed = context(&runtime, "failed");
     assert!(matches!(
-        owner.init_context(&failed),
+        owner.setup_context(&failed),
         Err(InstallationError::Lifecycle {
             extension_id: "b",
-            operation: "init_context",
+            operation: "setup_context",
             ..
         })
     ));
     assert!(matches!(
-        owner.init_context(&failed),
+        owner.setup_context(&failed),
         Err(InstallationError::ContextAlreadyInitialized)
     ));
     drop(failed);
@@ -319,7 +329,7 @@ fn failed_context_is_retained_and_cleanup_errors_are_aggregated_and_retryable() 
     assert_eq!(options.drops.load(SeqCst), 0);
     let fresh = context(&runtime, "fresh");
     assert!(matches!(
-        owner.init_context(&fresh),
+        owner.setup_context(&fresh),
         Err(InstallationError::Closing)
     ));
     failing.cleanup_fails.store(false, SeqCst);
@@ -331,91 +341,74 @@ fn failed_context_is_retained_and_cleanup_errors_are_aggregated_and_retryable() 
 }
 
 #[test]
-fn preflight_rejects_async_and_hook_conflicts_without_setup_or_replacing_host_hook() {
+fn hookless_owner_preserves_host_hook() {
     let runtime = Runtime::new().unwrap();
     let host_calls = Arc::new(AtomicUsize::new(0));
     runtime.set_promise_hook(Some(counting_hook(host_calls.clone())));
     let context = context(&runtime, "host");
-    let options = Options::default();
-    let result = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(options.clone()))
-        .with_extension(Probe::<1>(Options {
-            requires_async: true,
-            ..options.clone()
-        }))
-        .build()
-        .unwrap()
-        .install(&runtime);
-    assert!(matches!(
-        result,
-        Err(InstallationError::AsyncRequired { extension_id: "b" })
-    ));
-    assert_eq!(take_events(&options), ["a:factory", "b:factory"]);
-    promise(&context);
-    let before = host_calls.load(SeqCst);
-    assert!(before > 0);
-
-    let hooked = Options {
-        hook: true,
-        ..options.clone()
-    };
-    let result = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(hooked.clone()))
-        .with_extension(Probe::<1>(hooked))
-        .build()
-        .unwrap()
-        .install(&runtime);
-    assert!(matches!(
-        result,
-        Err(InstallationError::HookConflict {
-            first: "a",
-            second: "b"
-        })
-    ));
-    assert_eq!(
-        take_events(&options),
-        ["a:factory", "b:factory", "a:hook", "b:hook"]
-    );
-    promise(&context);
-    assert!(host_calls.load(SeqCst) > before);
-    assert_eq!(options.hook_calls.load(SeqCst), 0);
-
     let mut owner = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(options))
+        .with_extension::<Probe<0>>(Options::default())
         .build()
         .unwrap()
         .install(&runtime)
         .unwrap();
-    owner.shutdown().unwrap();
-    let before = host_calls.load(SeqCst);
     promise(&context);
-    assert!(
-        host_calls.load(SeqCst) > before,
-        "a hookless owner must leave the host hook alone"
-    );
+    let before = host_calls.load(SeqCst);
+    assert!(before > 0);
+    owner.shutdown().unwrap();
+    promise(&context);
+    assert!(host_calls.load(SeqCst) > before);
+}
+
+#[cfg(feature = "futures")]
+#[tokio::test]
+async fn preflight_rejects_mismatched_registrations_before_any_setup() {
+    let options = Options::default();
+    let runtime = Runtime::new().unwrap();
+    let mut builder = ExtensionBuilder::new().with_extension::<Probe<0>>(options.clone());
+    builder.add_async_extension::<Probe<1>>(options.clone());
+    assert!(matches!(
+        builder.build().unwrap().install(&runtime),
+        Err(InstallationError::AsyncRequired { extension_id: "b" })
+    ));
+    assert!(take_events(&options).is_empty());
+
+    let runtime = rquickjs::AsyncRuntime::new().unwrap();
+    let result = ExtensionBuilder::new()
+        .with_async_extension::<Probe<0>>(options.clone())
+        .with_extension::<Probe<1>>(options.clone())
+        .build()
+        .unwrap()
+        .async_install(&runtime)
+        .await;
+    assert!(matches!(
+        result,
+        Err(InstallationError::SyncRequired { extension_id: "b" })
+    ));
+    assert!(take_events(&options).is_empty());
 }
 
 #[test]
-fn promise_hook_is_taken_once_and_removed_only_after_successful_shutdown() {
+fn extension_manages_hook_until_its_successful_shutdown() {
     let options = Options {
         hook: true,
         ..Options::default()
     };
     let runtime = Runtime::new().unwrap();
     let mut owner = ExtensionBuilder::new()
-        .with_extension(Probe::<0>(options.clone()))
+        .with_extension::<Probe<0>>(options.clone())
         .build()
         .unwrap()
         .install(&runtime)
         .unwrap();
-    assert_eq!(take_events(&options), ["a:factory", "a:hook", "a:setup"]);
+    assert_eq!(take_events(&options), ["a:setup"]);
     let first = context(&runtime, "first");
     let second = context(&runtime, "second");
-    // Hooks must tolerate contexts before init_context has run.
+    // Hooks must tolerate contexts before setup_context has run.
     promise(&first);
     assert!(options.hook_calls.load(SeqCst) > 0);
-    owner.init_context(&first).unwrap();
-    owner.init_context(&second).unwrap();
+    owner.setup_context(&first).unwrap();
+    owner.setup_context(&second).unwrap();
     options.cleanup_fails.store(true, SeqCst);
     assert!(owner.shutdown().is_err());
     let before = options.hook_calls.load(SeqCst);
@@ -432,7 +425,6 @@ fn promise_hook_is_taken_once_and_removed_only_after_successful_shutdown() {
     owner.shutdown().unwrap();
     promise(&first);
     assert!(host_calls.load(SeqCst) > 0);
-    assert!(!take_events(&options).iter().any(|event| event == "a:hook"));
 }
 
 #[cfg(feature = "futures")]
@@ -445,68 +437,78 @@ mod asynchronous {
     };
 
     #[derive(Clone, Default, JsLifetime)]
-    struct WorkerOptions(Arc<Mutex<Vec<&'static str>>>);
-
-    struct Worker(WorkerOptions);
-    struct WorkerState {
-        events: WorkerOptions,
-        cancel: Mutex<Option<oneshot::Sender<()>>>,
-        done: Option<oneshot::Receiver<()>>,
-        started: Mutex<Option<(oneshot::Receiver<()>, oneshot::Sender<()>)>>,
+    struct WorkerOptions {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        state: Arc<Mutex<Option<WorkerState>>>,
     }
 
-    impl Extension<WorkerOptions> for Worker {
+    struct Worker;
+    struct WorkerState {
+        cancel: Option<oneshot::Sender<()>>,
+        done: Option<oneshot::Receiver<()>>,
+        started: Option<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
+    }
+
+    impl rquickjs_extension::AsyncExtension for Worker {
+        type Options = WorkerOptions;
+
         fn id() -> &'static str {
             "worker"
         }
-        fn options(self) -> WorkerOptions {
-            self.0
-        }
-        fn installation(options: &WorkerOptions) -> impl Installation<WorkerOptions> + 'static {
+
+        async fn setup(_: &AsyncRuntime, options: &WorkerOptions) -> Result<()> {
+            // Keeping Rc across an await verifies lifecycle futures need not be Send.
+            let marker = std::rc::Rc::new(());
+            tokio::task::yield_now().await;
+            assert_eq!(std::rc::Rc::strong_count(&marker), 1);
             let (cancel, cancelled) = oneshot::channel();
             let (complete, done) = oneshot::channel();
-            WorkerState {
-                events: options.clone(),
-                cancel: Mutex::new(Some(cancel)),
+            *options.state.lock().unwrap() = Some(WorkerState {
+                cancel: Some(cancel),
                 done: Some(done),
-                started: Mutex::new(Some((cancelled, complete))),
-            }
-        }
-    }
-
-    impl Installation<WorkerOptions> for WorkerState {
-        fn requires_async(&self) -> bool {
-            true
-        }
-        fn setup(&mut self) -> Result<()> {
-            panic!("async_setup must be used")
-        }
-        fn shutdown(&mut self) -> Result<()> {
-            panic!("async_shutdown must be used")
-        }
-
-        async fn async_setup(&mut self) -> Result<()> {
-            tokio::task::yield_now().await;
-            self.events.0.lock().unwrap().push("async_setup");
-            Ok(())
-        }
-
-        fn init_context(&self, ctx: &Ctx<'_>, _: &WorkerOptions) -> Result<()> {
-            let (cancelled, complete) = self.started.lock().unwrap().take().unwrap();
-            let events = self.events.clone();
-            ctx.spawn(async move {
-                cancelled.await.unwrap();
-                events.0.lock().unwrap().push("worker_done");
-                complete.send(()).unwrap();
+                started: Some((cancelled, complete)),
             });
+            options.events.lock().unwrap().push("async_setup");
             Ok(())
         }
 
-        fn shutdown_context(&self, _: &Ctx<'_>) -> Result<()> {
-            self.events.0.lock().unwrap().push("cancel");
-            self.cancel
+        async fn setup_context(ctx: &Ctx<'_>, options: &WorkerOptions) -> Result<()> {
+            tokio::task::yield_now().await;
+            let (cancelled, complete) = options
+                .state
                 .lock()
                 .unwrap()
+                .as_mut()
+                .unwrap()
+                .started
+                .take()
+                .unwrap();
+            let events = options.events.clone();
+            ctx.spawn(async move {
+                cancelled.await.unwrap();
+                events.lock().unwrap().push("worker_done");
+                complete.send(()).unwrap();
+            });
+            options.events.lock().unwrap().push("async_setup_context");
+            ctx.globals().set("worker_ready", true)?;
+            Ok(())
+        }
+
+        async fn shutdown_context(ctx: &Ctx<'_>) -> Result<()> {
+            let options = ctx.userdata::<WorkerOptions>().unwrap().clone();
+            tokio::task::yield_now().await;
+            options
+                .events
+                .lock()
+                .unwrap()
+                .push("async_shutdown_context");
+            options
+                .state
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .cancel
                 .take()
                 .unwrap()
                 .send(())
@@ -514,9 +516,18 @@ mod asynchronous {
             Ok(())
         }
 
-        async fn async_shutdown(&mut self) -> Result<()> {
-            self.done.take().unwrap().await.unwrap();
-            self.events.0.lock().unwrap().push("async_shutdown");
+        async fn shutdown(_: &AsyncRuntime, options: &WorkerOptions) -> Result<()> {
+            let done = options
+                .state
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .done
+                .take()
+                .unwrap();
+            done.await.unwrap();
+            options.events.lock().unwrap().push("async_shutdown");
             Ok(())
         }
     }
@@ -526,13 +537,13 @@ mod asynchronous {
         let options = Options::default();
         let runtime = AsyncRuntime::new().unwrap();
         let result = ExtensionBuilder::new()
-            .with_extension(Probe::<0>(options.clone()))
-            .with_extension(Probe::<1>(Options {
+            .with_async_extension::<Probe<0>>(options.clone())
+            .with_async_extension::<Probe<1>>(Options {
                 setup_fails: true,
                 cleanup_fails: Arc::new(AtomicBool::new(true)),
                 ..options.clone()
-            }))
-            .with_extension(Probe::<2>(options.clone()))
+            })
+            .with_async_extension::<Probe<2>>(options.clone())
             .build()
             .unwrap()
             .async_install(&runtime)
@@ -541,7 +552,7 @@ mod asynchronous {
             panic!("expected primary setup and rollback errors");
         };
         assert_eq!(errors.len(), 2);
-        for (error, expected) in errors.iter().zip(["async_setup", "async_shutdown"]) {
+        for (error, expected) in errors.iter().zip(["setup", "shutdown"]) {
             assert!(matches!(
                 error,
                 InstallationError::Lifecycle {
@@ -553,37 +564,26 @@ mod asynchronous {
         }
         assert_eq!(
             take_events(&options),
-            [
-                "a:factory",
-                "b:factory",
-                "c:factory",
-                "a:hook",
-                "b:hook",
-                "c:hook",
-                "a:setup",
-                "b:setup",
-                "b:shutdown",
-                "a:shutdown",
-            ]
+            ["a:setup", "b:setup", "b:shutdown", "a:shutdown",]
         );
     }
 
     #[tokio::test]
-    async fn async_shutdown_drives_spawned_work_and_sync_defaults_also_work() {
+    async fn async_lifecycle_awaits_context_callbacks_and_drives_spawned_work() {
         timeout(Duration::from_secs(5), async {
             let runtime = AsyncRuntime::new().unwrap();
             let events = WorkerOptions::default();
             let sync = Options::default();
             let mut owner = ExtensionBuilder::new()
-                .with_extension(Probe::<0>(sync.clone()))
-                .with_extension(Worker(events.clone()))
+                .with_async_extension::<Probe<0>>(sync.clone())
+                .with_async_extension::<Worker>(events.clone())
                 .build()
                 .unwrap()
                 .async_install(&runtime)
                 .await
                 .unwrap();
-            assert_eq!(*events.0.lock().unwrap(), ["async_setup"]);
-            assert_eq!(take_events(&sync), ["a:factory", "a:hook", "a:setup"]);
+            assert_eq!(*events.events.lock().unwrap(), ["async_setup"]);
+            assert_eq!(take_events(&sync), ["a:setup"]);
             let context = AsyncContext::full(&runtime).await.unwrap();
             context
                 .with(|ctx| {
@@ -591,9 +591,16 @@ mod asynchronous {
                     ctx.spawn(std::future::pending::<()>());
                 })
                 .await;
-            owner.init_context(&context).await.unwrap();
+            owner.setup_context(&context).await.unwrap();
+            context
+                .with(|ctx| assert!(ctx.globals().get::<_, bool>("worker_ready").unwrap()))
+                .await;
+            assert_eq!(
+                *events.events.lock().unwrap(),
+                ["async_setup", "async_setup_context"]
+            );
             assert!(matches!(
-                owner.init_context(&context).await,
+                owner.setup_context(&context).await,
                 Err(InstallationError::ContextAlreadyInitialized)
             ));
             drop(context);
@@ -604,8 +611,14 @@ mod asynchronous {
                 "unrelated work must remain pending"
             );
             assert_eq!(
-                *events.0.lock().unwrap(),
-                ["async_setup", "cancel", "worker_done", "async_shutdown"]
+                *events.events.lock().unwrap(),
+                [
+                    "async_setup",
+                    "async_setup_context",
+                    "async_shutdown_context",
+                    "worker_done",
+                    "async_shutdown"
+                ]
             );
             assert_eq!(
                 take_events(&sync),
